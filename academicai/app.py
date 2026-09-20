@@ -5,7 +5,7 @@ Provides:
 - Modern `@asynccontextmanager async def lifespan(app: FastAPI)` replacing deprecated `@app.on_event`
 - Application factory `create_app() -> FastAPI`
 - Module-level `app = create_app()`
-- Route handlers: /health, /internal/cost-status, /v1/models, /v1/chat/completions
+- Route handlers: /health, /internal/cost-status, /internal/opencode-models, /v1/models, /v1/chat/completions
 - Dynamic configuration resolution via `_get_setting` for monkeypatch backward compatibility
 """
 
@@ -48,6 +48,7 @@ from academicai.cost_calculation import (
     ModelCatalog,
     RequestCost,
 )
+from academicai.opencode_costs import build_opencode_cost_map
 from academicai.local_cost_tracker import (
     get_local_cost_store,
     LocalCostStore,
@@ -128,6 +129,7 @@ _INITIAL_DEFAULTS: dict[str, Any] = {
     "_calculate_request_cost": calculate_request_cost,
     "get_model_catalog": get_model_catalog,
     "_get_model_catalog": get_model_catalog,
+    "build_opencode_cost_map": build_opencode_cost_map,
     "get_local_cost_store": get_local_cost_store,
     "_get_local_cost_store": get_local_cost_store,
     "validate_request_json_size": validate_request_json_size,
@@ -316,6 +318,25 @@ def cost_status(key: str = Depends(verify_key)):
     payload["backend_cost_monitoring"] = dict(base_payload)
     payload["local_cost_tracking"] = local_status
     return payload
+
+
+def opencode_models(key: str = Depends(verify_key)):
+    """
+    Interner Endpunkt: opencode-kompatible Kostenkarte.
+
+    Liefert die pro-1.000.000-Token-Raten des lokalen Modellkatalogs in der
+    Form, die opencode für seine Modellkonfiguration erwartet.
+    """
+    catalog_fn = (
+        _get_setting("_get_model_catalog")
+        or _get_setting("get_model_catalog", get_model_catalog)
+    )
+    catalog = catalog_fn()
+    cost_map_fn = _get_setting("build_opencode_cost_map", build_opencode_cost_map)
+    return {
+        "currency": catalog.currency,
+        "models": cost_map_fn(catalog),
+    }
 
 
 async def list_models(key: str = Depends(verify_key)):
@@ -800,6 +821,7 @@ def create_app() -> FastAPI:
 
     application.get("/health")(health)
     application.get("/internal/cost-status")(cost_status)
+    application.get("/internal/opencode-models")(opencode_models)
     application.get("/v1/models")(list_models)
     application.post("/v1/chat/completions")(chat_completions)
     application.post("/v1/responses")(responses)
@@ -818,6 +840,7 @@ __all__ = [
     "verify_key",
     "health",
     "cost_status",
+    "opencode_models",
     "list_models",
     "chat_completions",
     "responses",

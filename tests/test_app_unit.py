@@ -2,10 +2,10 @@
 Unit tests for academicai.app module (FastAPI application factory & lifespan).
 
 Validates:
-- create_app() instantiates a FastAPI app with required routes (/health, /internal/cost-status, /v1/models, /v1/chat/completions)
+- create_app() instantiates a FastAPI app with required routes (/health, /internal/cost-status, /internal/opencode-models, /v1/models, /v1/chat/completions)
 - Lifespan context manager executes startup (validate_config, write_pid_file) and shutdown (cleanup_pid_file) hooks
 - Lifespan execution via TestClient context manager
-- Route handler direct execution and delegation: health, cost_status, list_models, verify_key
+- Route handler direct execution and delegation: health, cost_status, opencode_models, list_models, verify_key
 - Error handling in list_models (502 on failure)
 - Tool post-guard in academicai.tool_emulation (apply_post_tool_guard and _apply_post_tool_guard)
 - Backward compatibility re-exports on server and academicai packages
@@ -13,6 +13,8 @@ Validates:
 
 import asyncio
 import inspect
+from decimal import Decimal
+
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
@@ -27,9 +29,11 @@ from academicai.app import (
     verify_key,
     health,
     cost_status,
+    opencode_models,
     list_models,
     chat_completions,
 )
+from academicai.cost_calculation import ModelCatalog, ModelPricing
 from academicai.tool_emulation import (
     apply_post_tool_guard,
     _apply_post_tool_guard,
@@ -65,6 +69,9 @@ def test_create_app_instantiates_fastapi_with_routes():
 
     assert "/internal/cost-status" in registered
     assert "GET" in registered["/internal/cost-status"]
+
+    assert "/internal/opencode-models" in registered
+    assert "GET" in registered["/internal/opencode-models"]
 
     assert "/v1/models" in registered
     assert "GET" in registered["/v1/models"]
@@ -145,6 +152,31 @@ def test_cost_status_handler_delegation(monkeypatch):
     assert payload.get("source") == "cache"
     assert "local_cost_tracking" in payload
     assert "model_catalog" in payload["local_cost_tracking"]
+
+
+def test_opencode_models_handler_delegation(monkeypatch, tmp_path):
+    catalog = ModelCatalog(
+        cache_file=tmp_path / "unit_opencode_catalog.json",
+        ttl_seconds=86400,
+        currency="EUR",
+    )
+    catalog._pricing_map = {
+        "gpt-4o": ModelPricing(
+            model_id="gpt-4o",
+            input_cost_per_token=Decimal("0.0000014"),
+            output_cost_per_token=Decimal("0.0000044"),
+        )
+    }
+    monkeypatch.setattr(ai_app, "_get_model_catalog", lambda: catalog)
+
+    payload = opencode_models(key="valid-key")
+
+    assert payload == {
+        "currency": "EUR",
+        "models": {"gpt-4o": {"input": 1.4, "output": 4.4}},
+    }
+    assert type(payload["models"]["gpt-4o"]["input"]) is float
+    assert type(payload["models"]["gpt-4o"]["output"]) is float
 
 
 def test_list_models_handler_success(monkeypatch):
@@ -240,6 +272,7 @@ def test_backward_compatibility_server_and_academicai_reexports():
         "verify_key",
         "health",
         "cost_status",
+        "opencode_models",
         "list_models",
         "chat_completions",
         "apply_post_tool_guard",
@@ -274,6 +307,7 @@ def test_backward_compatibility_server_and_academicai_reexports():
         "verify_key",
         "health",
         "cost_status",
+        "opencode_models",
         "list_models",
         "chat_completions",
         "responses",

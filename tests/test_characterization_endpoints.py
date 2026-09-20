@@ -3,14 +3,57 @@ Characterization tests for AcademicAI-Proxy public endpoints.
 Captures and protects existing public contracts before modularization refactoring:
   - GET /health
   - GET /internal/cost-status
+  - GET /internal/opencode-models
   - GET /v1/models
   - POST /v1/chat/completions
 """
+
+from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
 
 import server
+from academicai.cost_calculation import ModelCatalog, ModelPricing
+
+
+def _fake_catalog(tmp_path) -> ModelCatalog:
+    """Build an offline catalog (no disk/network) for cost-map endpoint tests."""
+    catalog = ModelCatalog(
+        cache_file=tmp_path / "char_opencode_catalog.json",
+        ttl_seconds=86400,
+        currency="EUR",
+    )
+    catalog._pricing_map = {
+        "gpt-4o": ModelPricing(
+            model_id="gpt-4o",
+            input_cost_per_token=Decimal("0.0000014"),
+            output_cost_per_token=Decimal("0.0000044"),
+        ),
+        "gemini-2.5-pro": ModelPricing(
+            model_id="gemini-2.5-pro",
+            input_cost_per_token=Decimal("0.0000014"),
+            output_cost_per_token=Decimal("0.0000044"),
+            is_tiered=True,
+            tiers=[
+                {
+                    "tier": 1,
+                    "name": "short_context",
+                    "max_prompt_tokens": 128000,
+                    "input_cost_per_token": "0.0000014",
+                    "output_cost_per_token": "0.0000044",
+                },
+                {
+                    "tier": 2,
+                    "name": "long_context",
+                    "max_prompt_tokens": 1048576,
+                    "input_cost_per_token": "0.0000028",
+                    "output_cost_per_token": "0.0000088",
+                },
+            ],
+        ),
+    }
+    return catalog
 
 
 @pytest.fixture
@@ -90,6 +133,42 @@ def test_cost_status_authenticated_returns_expected_structure(client, monkeypatc
     assert "local_cost_tracking" in data
     assert "all_time" in data["local_cost_tracking"]
     assert "model_catalog" in data["local_cost_tracking"]
+
+
+# ---------------------------------------------------------------------------
+# GET /internal/opencode-models
+# ---------------------------------------------------------------------------
+
+
+def test_opencode_models_unauthenticated_returns_401(client):
+    """GET /internal/opencode-models returns 401 Unauthorized without auth headers."""
+    resp = client.get("/internal/opencode-models")
+    assert resp.status_code == 401
+    assert resp.json().get("detail") == "Unauthorized"
+
+
+def test_opencode_models_authenticated_returns_cost_map(client, monkeypatch, tmp_path):
+    """GET /internal/opencode-models returns the opencode cost map as JSON floats."""
+    monkeypatch.setattr(server, "_get_model_catalog", lambda: _fake_catalog(tmp_path))
+
+    resp = client.get("/internal/opencode-models", headers=_auth_headers())
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert data["currency"] == "EUR"
+    assert data["models"] == {
+        "gpt-4o": {"input": 1.4, "output": 4.4},
+        "gemini-2.5-pro": {
+            "input": 1.4,
+            "output": 4.4,
+            "context_over_200k": {"input": 2.8, "output": 8.8},
+        },
+    }
+
+    # No Decimal may leak into the JSON response; every rate must be a JSON number.
+    for entry in data["models"].values():
+        assert type(entry["input"]) is float
+        assert type(entry["output"]) is float
 
 
 # ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@ Endpoints:
     POST /v1/responses              → OpenAI Responses API (Codex CLI / Desktop)
     GET  /health                    → Health Check
     GET  /internal/cost-status      → Interner Kosten-Status
+    GET  /internal/opencode-models  → opencode-kompatible Modell-Kostenkarte
 """
 
 import os
@@ -221,6 +222,7 @@ from academicai.app import (
     verify_key,
     health,
     cost_status,
+    opencode_models,
     list_models,
     chat_completions,
     responses,

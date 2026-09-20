@@ -287,6 +287,25 @@ Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigke
   - **Exakte Konversion (`Decimal`):** Die per-Token-Rate wird als `Decimal` mit `Decimal(1_000_000)` multipliziert und erst am Ende nach `float` gecastet, um Fließkomma-Rauschen (z. B. `1.4000000000000001`) zu vermeiden.
   - **Reinheit:** Kein Netzwerk, kein Dateisystem, kein Zugriff auf das Katalog-Singleton (`get_model_catalog`); es wird ausschließlich der übergebene `catalog` gelesen.
   - Re-exportiert über `academicai/__init__.py` und `server.py`.
+- **HTTP-Projektion (`GET /internal/opencode-models`):**
+  - Authentifizierter interner Endpunkt (Bearer Token via `verify_key`, identisch zu `GET /internal/cost-status`), Handler `opencode_models` in [`academicai/app.py`](../../academicai/app.py).
+  - Löst den Katalog dynamisch auf (`_get_model_catalog` / `get_model_catalog`), damit Tests den Katalog monkeypatchen können, und liefert:
+    ```json
+    {
+      "currency": "EUR",
+      "models": {
+        "gpt-4o": { "input": 1.4, "output": 4.4 },
+        "gemini-2.5-pro": {
+          "input": 1.4,
+          "output": 4.4,
+          "context_over_200k": { "input": 2.8, "output": 8.8 }
+        }
+      }
+    }
+    ```
+  - `currency` stammt aus `catalog.currency` (Top-Level); `models` ist das Ergebnis von `build_opencode_cost_map(catalog)`.
+  - Alle Raten sind reine JSON-Zahlen (`float`) — durch die `Decimal`-Konversion in `build_opencode_cost_map` gelangt kein `Decimal` in die Response.
+  - Nicht authentifizierte Aufrufe liefern `401` mit `{"detail": "Unauthorized"}`.
 
 ### Persistenter lokaler Aggregator (`LocalCostStore`, `CostAggregationBucket`)
 - **Genau-einmal-Abrechnung (`record_request`):**
@@ -429,6 +448,7 @@ Das Modul [`academicai/app.py`](../../academicai/app.py) kapselt die FastAPI-Anw
 - Registriert alle HTTP-Routen deklarativ:
   - `GET /health` $\to$ `health`
   - `GET /internal/cost-status` $\to$ `cost_status` (authentifiziert via `verify_key`)
+  - `GET /internal/opencode-models` $\to$ `opencode_models` (authentifiziert via `verify_key`)
   - `GET /v1/models` $\to$ `list_models` (authentifiziert via `verify_key`)
   - `POST /v1/chat/completions` $\to$ `chat_completions` (Request-Guards, Rate-Limiting, Tool-Emulation, Streaming, Humanisierung)
   - `POST /v1/responses` $\to$ `responses` (OpenAI Responses API, authentifiziert via `verify_key`)

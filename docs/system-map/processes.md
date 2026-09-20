@@ -22,6 +22,7 @@ Der Server-Lifecycle wird modern über FastAPI Lifespan Events gesteuert:
   2. Request Handling Phase (Active HTTP Server):
      ├─ GET /health (Backend Health Check & Latenzmessung)
      ├─ GET /internal/cost-status (Cost Status Snapshot aus Cache)
+     ├─ GET /internal/opencode-models (opencode-kompatible Modell-Kostenkarte aus lokalem Katalog)
      ├─ GET /v1/models (Modell-Discovery)
      ├─ POST /v1/chat/completions (OpenAI Chat Completions via _execute_completion_pipeline)
      └─ POST /v1/responses (OpenAI Responses API für Codex CLI & Desktop via _execute_completion_pipeline)
@@ -213,7 +214,7 @@ Die Test-Suiten decken die sensiblen Transformations- und Sicherheitsheuristiken
 
 | Test-Suite | Testfokus & Schutzbereich |
 | :--- | :--- |
-| `test_characterization_endpoints.py` | Charakterisierungssuite für öffentliche Schnittstellenverträge (`GET /health`, `GET /internal/cost-status`, `GET /v1/models`, `POST /v1/chat/completions`) mittels `fastapi.testclient.TestClient`. |
+| `test_characterization_endpoints.py` | Charakterisierungssuite für öffentliche Schnittstellenverträge (`GET /health`, `GET /internal/cost-status`, `GET /internal/opencode-models`, `GET /v1/models`, `POST /v1/chat/completions`) mittels `fastapi.testclient.TestClient`. |
 | `test_tool_emulation.py` | E2E- & Kern-Tests für JSON-Mode Responses und Fallback-Formatierer. |
 | `test_tool_emulation_unit.py` | Unit-Tests für TypeScript-Style Tool-Signaturen, hard `tool_choice` Enforcement, JSON-Repair Sanitization (Trailing Commas, Escapes) und `<tool_result>` XML-Tags. |
 | `test_multi_step_tool_emulation.py` | Mehrstufige Handoffs: Tool Call → Result → Next Call → Final Answer. |
@@ -230,7 +231,7 @@ Die Test-Suiten decken die sensiblen Transformations- und Sicherheitsheuristiken
 | `test_cost_headers.py` | Integrationstests für Kosten-Header: Überprüfung aller `X-AcademicAI-*-Cost`-Header in Chat Completions, SSE-Streaming, Responses API und Deaktivierungs-Toggle (`ENABLE_LOCAL_COST_TRACKING=False`). |
 | `test_runtime_unit.py` | Unit-Tests für Laufzeit-Lifecycle: PID-File-Erstellung und -Bereinigung mit PID-Matching, Backend-Health-Checks (Erfolg, Timeout, Fehler, Deaktivierung), Health-Payload-Generierung (`ok`/`degraded`) und Server-Re-Exports. |
 | `test_logging_config_unit.py` | Unit-Tests für Logging-Konfiguration: Formatter, rotierende File-Handler (Info & Error), Konsolen-Handler, Uvicorn-Logger-Wiring (propagate=False), dynamische Pfadauflösung, Windows-kompatibles Schließen via close_handlers und Server-Re-Exports. |
-| `test_app_unit.py` | Unit-Tests für Application Factory (`create_app`), modernen ASGI-Lifespan (Startup/Shutdown Hooks, Starlette TestClient), Routing-Delegation (`/health`, `/internal/cost-status`, `/v1/models`, `/v1/chat/completions`), Fehlerbehandlung (502) sowie `apply_post_tool_guard` und Server-Re-Exports. |
+| `test_app_unit.py` | Unit-Tests für Application Factory (`create_app`), modernen ASGI-Lifespan (Startup/Shutdown Hooks, Starlette TestClient), Routing-Delegation (`/health`, `/internal/cost-status`, `/internal/opencode-models`, `/v1/models`, `/v1/chat/completions`), Fehlerbehandlung (502) sowie `apply_post_tool_guard` und Server-Re-Exports. |
 | `test_responses_api.py` | Umfassende Suite für OpenAI Responses API (`POST /v1/responses`): Normalisierung (Top-level instructions, strukturierte input-Items, flat/nested tools), Validierung (422/413), Non-Streaming Serialization, vollständige SSE-Event-Sequenz, Rust-kompatibles Token-Accounting (`input_tokens`/`output_tokens`), Authentifizierung und Multi-Turn-Tool-Roundtrip mit sandbox-basiertem `function_call_output`. |
 | `run_local_tests.ps1` | Lokaler Test-Runner: Führt Offline-Tests aus bzw. startet im E2E-Modus den isolierten Test-Server auf **Port 11436**, führt `pytest` aus und stoppt den Server sauber via PID. |
 
