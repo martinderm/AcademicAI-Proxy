@@ -100,6 +100,14 @@ jedem Fall.
   niedrig geschätzt. Der Proxy meldet die Long-Context-Stufe ab 128k.
   (Hermetisch verifiziert: 300k Input / 500 Output auf `gpt-5.5` ergab exakt
   den Baseline-Preis, nicht den Long-Context-Preis.)
+- **Auch das models.dev-Format `cost.tiers` greift in 1.18.31 nicht.** Eine
+  Konfiguration mit `tiers: [{ "input": 11.0, "output": 49.5, "tier": { "type":
+  "context", "size": 200000 } }]` ergab im selben 300k-Test ebenfalls exakt den
+  Baseline-Preis. Tier-Genauigkeit ist für Custom-Provider auf 1.18.31 daher
+  nicht abbildbar; solange der Client-Standard `limit.context: 128000` gilt,
+  wird die Long-Context-Stufe ohnehin nie erreicht und die Baseline ist exakt.
+  Bei opencode V2 (dev mappt `cost.tiers` mit `tier.size`) ist eine exakte
+  Abbildung nachrüstbar.
 - **Vorhandenes `cost` wird überschrieben.** Ein bereits am Modell
   konfiguriertes `cost`-Feld wird durch den injizierten Wert ersetzt.
 

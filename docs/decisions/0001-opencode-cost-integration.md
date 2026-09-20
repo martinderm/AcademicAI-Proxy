@@ -67,6 +67,13 @@ widerspiegeln. Preishoheit und -berechnung bleiben im Proxy.
     angewandt (T05 hermetisch verifiziert); >200k-Requests laufen zu
     Baseline-Raten. Das Feld wird schema-konform weiter injiziert
     (zukunftssicher).
+  - Long-Context-Stufen sind auf 1.18.31 für Custom-Provider generell nicht
+    abbildbar: auch das models.dev-Format `cost.tiers` (mit
+    `tier: {type: "context", size: N}`) wird ignoriert (hermetisch verifiziert,
+    300k-Input-Test). Praktische Auswirkung ~0, solange der Client-Standard
+    `limit.context: 128000` gilt, da Tier 2 dann nie erreicht wird.
+    **Follow-up:** Bei opencode V2 (dev mappt `cost.tiers`) Endpoint/Plugin um
+    `tiers` mit `size: 128000` erweitern und re-verifizieren.
   - Wirkt nur für neue Assistant-Messages; Alt-Sessions bleiben bei `0`.
 - **Wartung:** Das Plugin ist versionengebunden an opencodes Hook-API; bei
   opencode-Upgrades ist der `config`-Hook zu prüfen (Test: `node --test`).
@@ -80,6 +87,8 @@ widerspiegeln. Preishoheit und -berechnung bleiben im Proxy.
   - `gpt-5-mini`, 1000/500 Tokens → `cost = 0.00138` (exakt Baseline).
   - `gpt-5.5`, 300000/500 Tokens → `cost = 1.6665` (exakt Baseline; belegt,
     dass `context_over_200k` nicht angewandt wird).
+  - Zusatztest mit Config-`cost.tiers` (`tier.size = 200000`), 300000/500
+    Tokens → ebenfalls `1.6665` (auch `tiers` wird von 1.18.31 ignoriert).
 
 ## Referenzen
 
