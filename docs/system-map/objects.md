@@ -306,6 +306,7 @@ Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigke
   - `currency` stammt aus `catalog.currency` (Top-Level); `models` ist das Ergebnis von `build_opencode_cost_map(catalog)`.
   - Alle Raten sind reine JSON-Zahlen (`float`) — durch die `Decimal`-Konversion in `build_opencode_cost_map` gelangt kein `Decimal` in die Response.
   - Nicht authentifizierte Aufrufe liefern `401` mit `{"detail": "Unauthorized"}`.
+  - **Konsument (Client-Artefakt):** [`integrations/opencode/academicai-cost-plugin.js`](../../integrations/opencode/academicai-cost-plugin.js) ruft den Endpoint beim opencode-Start ab und injiziert die Raten per `config`-Hook als `cost` in die konfigurierten `academicai`-Modelle (Details und Grenzen: [`../decisions/0001-opencode-cost-integration.md`](../decisions/0001-opencode-cost-integration.md)). Das Plugin verändert keine Proxy-Objekte oder -Prozesse.
 
 ### Persistenter lokaler Aggregator (`LocalCostStore`, `CostAggregationBucket`)
 - **Genau-einmal-Abrechnung (`record_request`):**

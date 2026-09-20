@@ -93,10 +93,13 @@ jedem Fall.
 - **Keine Cache-Preise.** `cache_read`/`cache_write` werden nicht injiziert, da
   der Proxy keine Cache-Preisstufen kennt. Greift beim Modell Caching, kann
   `$ Spent` den tatsächlichen Aufwand unterschätzen.
-- **`context_over_200k` ist eine Näherung.** Der Proxy emittiert die Stufe nur
-  bei einem Long-Context-Tarif; seine Grenze liegt jedoch bei 128k Token.
-  opencode wendet die Stufe erst ab 200k an, weshalb die 200k-Grenze die
-  tatsächliche 128k-Schwelle nur annähert.
+- **`context_over_200k` wird von opencode 1.18.31 nicht angewandt.** Das Feld
+  wird schema-konform weiterhin injiziert (zukunftssicher), aber opencode
+  1.18.31 ignoriert es bei der Session-Kostenrechnung: Requests mit mehr als
+  200k Input-Tokens werden mit den Baseline-Raten berechnet und dadurch zu
+  niedrig geschätzt. Der Proxy meldet die Long-Context-Stufe ab 128k.
+  (Hermetisch verifiziert: 300k Input / 500 Output auf `gpt-5.5` ergab exakt
+  den Baseline-Preis, nicht den Long-Context-Preis.)
 - **Vorhandenes `cost` wird überschrieben.** Ein bereits am Modell
   konfiguriertes `cost`-Feld wird durch den injizierten Wert ersetzt.
 

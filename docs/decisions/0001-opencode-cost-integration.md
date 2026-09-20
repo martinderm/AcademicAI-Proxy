@@ -1,0 +1,89 @@
+# ADR 0001: AcademicAI-Kosten im opencode Session-Panel (`$ Spent`)
+
+- **Status:** Accepted
+- **Datum:** 2026-09-20
+- **Kontext:** AcademicAI-Proxy / opencode-Integration
+- **Betroffene Artefakte:** `academicai/opencode_costs.py`, `GET /internal/opencode-models`, `integrations/opencode/`
+
+## Kontext
+
+Der Proxy berechnet pro Request exakte AcademicAI-Kosten (`Decimal`, EUR pro
+Token, Tiers ab 128k) und persistiert sie in `data/local_cost_cache.json`.
+opencode berechnet die Session-Kosten (`$ Spent`) jedoch selbst aus
+`model.cost × tokens`. Für den Custom-Provider `academicai`
+(`@ai-sdk/openai-compatible`) fehlen Preisdaten, weshalb der Zähler bei `0`
+blieb (verifiziert an `ses_f6a6bb01...`: 4.995 Input- / 2.707 Output-Tokens,
+`cost=0.0`).
+
+Ziel: Der im Chat sichtbare `$ Spent`-Wert soll die realen Proxy-Kosten
+widerspiegeln. Preishoheit und -berechnung bleiben im Proxy.
+
+## Entscheidung
+
+1. Der Proxy exponiert seinen `ModelCatalog` in opencodes Pro-1.000.000-Token-
+   Konvention über den authentifizierten Endpoint `GET /internal/opencode-models`
+   (`{"currency", "models"}`).
+2. Ein schlankes **opencode-Plugin in JavaScript**
+   (`integrations/opencode/academicai-cost-plugin.js`) holt diesen Endpoint beim
+   Start und injiziert `cost` per `config`-Hook in die konfigurierten
+   `academicai`-Modelle.
+3. Die Werte werden **1:1 numerisch** übernommen (EUR-Zahlen als `$`-Anzeige),
+   ohne Währungsumrechnung.
+4. Die Entscheidung ist als diese ADR dokumentiert; das Verhalten wird in
+   `integrations/opencode/README.md` und `README.md` beschrieben.
+
+## Optionen
+
+| Option | Bewertung |
+| :--- | :--- |
+| **A: JS-Plugin + Preis-Endpoint** (gewählt) | Laufzeit-Injektion, bleibt mit dem 24h-Katalog frisch, kein Config-Editieren, keine Duplizierung der Preislogik (Python bleibt SSOT). Preis: JavaScript in einem Python-Repo. |
+| B: Statische `cost`-Felder in `opencode.json` | Einfach, aber manuell zu pflegen und sofort veraltet; `per_request`/Tiers bleiben ebenfalls limitiert. |
+| C: Python-Sync-Skript schreibt `cost` in die opencode-Config | Python-nativ und deterministisch, aber es editiert Nutzerkonfiguration, erzeugt Drift und ist nur bei manuellem Lauf frisch. Als **Fallback** vorgesehen, falls A nicht funktioniert. |
+| D: OpenChamber-`Settings → Usage`-Provider | Zeigt Aggregat-/Quota-Sicht statt Session-Kosten; Custom-Provider sind dort upstream nicht unterstützt (OpenChamber Issue #2327, offen) — benötigt Fork/Patch. Verworfen. |
+| E: Kosten aus Response-Headern lesen | Der Proxy sendet `X-AcademicAI-Request-Cost`, aber der AI-SDK-Stack von opencode reicht Custom-Header nicht an die Kostenrechnung durch. Nicht umsetzbar ohne Upstream-Änderung. |
+| F: Direkt in `opencode.db` schreiben | Fragil, greift in fremde Persistenz ein, keine Upstream-Garantie. Verworfen. |
+
+## Begründung
+
+- opencode ist eine Bun/Node-Anwendung; sein Plugin-System ist JS/TS-only. Der
+  `config`-Hook ist der einzige Laufzeit-Weg, Preise ohne manuelles
+  Config-Editieren zu injizieren.
+- Der Gate-Spike (siehe `runs/…/evidence/T01.md`) bewies, dass opencode 1.18.31
+  ein per Konfiguration gesetztes `cost` bei einem Custom-Provider anwendet
+  (hermetisch: exakt `0.0036` bei 1000/500 Tokens und `cost.input=1.4`).
+- Die Preislogik bleibt vollständig in Python; JS ist ein dünner Konsument des
+  Endpoints.
+
+## Konsequenzen
+
+- **Positiv:** `$ Spent` zeigt reale Proxy-Kosten pro Session/Modell; Preise
+  bleiben über den 24h-Katalog aktuell; kein Secret in Dateien (Key nur per
+  Header); ausfallsicher (Warnung statt Startabbruch).
+- **Grenzen (dokumentiert):**
+  - Anzeige ist `$`, Werte sind EUR (1:1).
+  - `per_request_cost` sowie Cache-Preise sind im opencode-Cost-Schema nicht
+    abbildbar; `$ Spent` kann unterschätzen.
+  - `context_over_200k` wird von opencode 1.18.31 bei der Kostenrechnung nicht
+    angewandt (T05 hermetisch verifiziert); >200k-Requests laufen zu
+    Baseline-Raten. Das Feld wird schema-konform weiter injiziert
+    (zukunftssicher).
+  - Wirkt nur für neue Assistant-Messages; Alt-Sessions bleiben bei `0`.
+- **Wartung:** Das Plugin ist versionengebunden an opencodes Hook-API; bei
+  opencode-Upgrades ist der `config`-Hook zu prüfen (Test: `node --test`).
+
+## Verifikation
+
+- T01-Gate (hermetisch): Plugin-Mechanismus bestätigt.
+- T02/T03: Modul + Endpoint, TDD, Proxy-Suite 240 passed.
+- T04: Plugin, TDD (`node:test`, 24 Tests), drei Review-Runden, APPROVE.
+- T05 (hermetisch, echtes Plugin gegen echten Test-Port 11436):
+  - `gpt-5-mini`, 1000/500 Tokens → `cost = 0.00138` (exakt Baseline).
+  - `gpt-5.5`, 300000/500 Tokens → `cost = 1.6665` (exakt Baseline; belegt,
+    dass `context_over_200k` nicht angewandt wird).
+
+## Referenzen
+
+- `integrations/opencode/README.md` — Installation & Grenzen
+- `docs/system-map/objects.md` — Endpoint & Modul
+- `docs/opencode-openchamber.md` — OpenCode/OpenChamber-Setup
+- opencode-Custom-Provider-Kosten (Upstream-Issue #17223), models.dev cost shape

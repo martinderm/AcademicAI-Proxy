@@ -73,6 +73,7 @@ While reliable for everyday agent tasks, emulating function calling over a text-
 
 - `GET /health` — Service & backend health check
 - `GET /internal/cost-status` — Cached cost snapshot
+- `GET /internal/opencode-models` — opencode-compatible model cost map (authenticated)
 - `GET /v1/models` — Dynamic model discovery
 - `POST /v1/chat/completions` — Standard OpenAI Chat Completions API
 - `POST /v1/responses` — OpenAI Responses API for OpenAI Codex CLI & Desktop
@@ -154,6 +155,24 @@ Der Proxy erfasst alle verfügbaren Modelle und deren Preise einmalig vom Endpun
 - **Startup ohne Latenz:** Beim Start des Proxies wird der Katalog sofort aus der lokalen JSON-Datei geladen.
 - **Background Refresh:** Nach Ablauf der 24 Stunden wird der Refresh asynchron im Hintergrund ausgelöst, ohne den Client-Request zu blockieren.
 - **Fehlertoleranz:** Sollte die AcademicAI-Modell-API temporär nicht erreichbar sein, greift der Proxy transparent auf den zuletzt gespeicherten Stand zurück.
+
+### opencode-Integration (`$ Spent`)
+
+opencode berechnet Session-Kosten aus `model.cost × tokens`. Für den Custom-Provider `academicai` fehlen diese Preisdaten, sodass der `$ Spent`-Zähler sonst bei `0` bliebe. Dafür gibt es zwei Bausteine:
+
+- **`GET /internal/opencode-models`** (authentifiziert via `verify_key`) liefert den lokalen `ModelCatalog` in opencodes Konvention (**Preis pro 1.000.000 Token**):
+  ```json
+  {"currency": "EUR", "models": {"gpt-5-mini": {"input": 0.28, "output": 2.2}}}
+  ```
+  Für gestaffelte Modelle kommt zusätzlich `context_over_200k` hinzu.
+- **opencode-Plugin** [`integrations/opencode/academicai-cost-plugin.js`](../integrations/opencode/academicai-cost-plugin.js) ruft diesen Endpoint beim Start auf und injiziert `cost` in die konfigurierten `academicai`-Modelle. Installation und Optionen: [`integrations/opencode/README.md`](../integrations/opencode/README.md).
+
+Grenzen (bewusst, siehe ADR [`docs/decisions/0001-opencode-cost-integration.md`](../docs/decisions/0001-opencode-cost-integration.md)):
+
+- Werte sind **EUR**, opencode rendert `$` — bewusst 1:1 ohne Umrechnung.
+- `per_request_cost` und Cache-Preise (`cache_read`/`cache_write`) sind im opencode-Schema nicht abbildbar; `$ Spent` kann dadurch geringfügig unterschätzen.
+- opencode 1.18.31 wendet `context_over_200k` bei der Session-Kostenrechnung nicht an (hermetisch verifiziert); Requests mit >200k Input laufen dort zu Baseline-Raten.
+- Die Anzeige wirkt nur für **neue** Assistant-Messages; Alt-Sessions bleiben bei `0`.
 
 ### Lokale Aggregation & Status-Endpunkt (`/internal/cost-status`)
 
@@ -431,10 +450,9 @@ Env flags:
 - `ACADEMICAI_HUMANIZATION_MODEL=<optional override>` (default: same model)
 - `ACADEMICAI_HUMANIZATION_TEMPERATURE=0.2`
 
-### Optional cost monitoring (currently untested in this repo setup)
+### Backend cost monitoring (optional)
 
-Cost monitoring is **disabled by default** and does nothing unless explicitly enabled.
-No automatic `/api/v1/cost` calls are made when disabled.
+Cost monitoring is **enabled by default** (`ACADEMICAI_ENABLE_COST_MONITORING=true`). It performs lazy/background refreshes of the AcademicAI `GET /api/v1/cost` snapshot and adds monitoring response headers. Independent of this, the local per-request cost calculation (default on) always works and does not require the upstream permission below.
 
 Env flags:
 
@@ -560,6 +578,7 @@ academicai-proxy/
     humanization.py      # Target channel detection & 2nd-pass rewriting
     local_cost_tracker.py # LocalCostStore, aggregations & ring-buffer history
     logging_config.py    # Rotating file handlers & uvicorn wiring
+    opencode_costs.py    # opencode-compatible per-1M cost map projection
     provider.py          # HTTP transport to AcademicAI backend
     request_guards.py    # Inbound payload validation & rate limiting
     responses.py         # OpenAI Responses API normalization & SSE serialization
@@ -570,14 +589,17 @@ academicai-proxy/
     architecture/        # Concept & modularization architecture docs
     archive/             # Legacy archive artifacts
     codex.md             # OpenAI Codex CLI & Desktop setup guide
+    decisions/           # Architecture Decision Records (ADRs)
     opencode-openchamber.md # OpenCode & OpenChamber Web/Mobile (Tailscale) setup guide
     system-map/          # ICM-aligned agent architecture map
     tenant-template/     # Environment templates
+  integrations/
+    opencode/            # opencode cost plugin & install docs
   server.py              # Slim CLI runner & compatibility layer
   start_server.ps1       # Controlled service startup
   stop_server.ps1        # Controlled service shutdown
   run_local_tests.ps1    # Offline and E2E test runner
-  tests/                 # Comprehensive test suite (225+ tests)
+  tests/                 # Comprehensive offline test suite (240+ tests)
   requirements.txt
   README.md
 ```

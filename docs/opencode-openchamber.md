@@ -202,6 +202,30 @@ Verifikation der Provider-Erkennung:
 opencode models academicai
 ```
 
+### Kosten-Anzeige (`$ Spent`)
+
+opencode kennt für Custom-Provider keine Preise; der Session-Zähler `$ Spent`
+bliebe daher bei `0`. Der Proxy liefert die Preise, ein Plugin injiziert sie:
+
+1. **Proxy-Endpoint** (authentifiziert via `verify_key`):
+   `GET /internal/opencode-models` liefert `{"currency", "models"}` mit Raten
+   pro 1.000.000 Token (inkl. `context_over_200k` bei gestaffelten Modellen).
+2. **Plugin installieren** (Details: [`../integrations/opencode/README.md`](../integrations/opencode/README.md)):
+   - Variante A: `academicai-cost-plugin.js` nach `~/.config/opencode/plugins/`
+     kopieren oder symlinken (Auto-Discovery).
+   - Variante B: im `plugin`-Array der `opencode.json` referenzieren.
+3. **Umgebung:** `ACADEMICAI_PROXY_API_KEY` muss im opencode-Prozess gesetzt
+   sein. Optional: `ACADEMICAI_PROXY_BASE_URL` (Default
+   `http://127.0.0.1:11435`) und `ACADEMICAI_OPENCODE_PROVIDER` (Default
+   `academicai`).
+
+Grenzen: Die Werte sind EUR, opencode rendert `$` (bewusst 1:1 ohne
+Umrechnung); `per_request_cost` und Cache-Preise sind im opencode-Schema nicht
+abbildbar; opencode 1.18.31 wendet `context_over_200k` bei der
+Session-Kostenrechnung nicht an; die Anzeige gilt nur für neue
+Assistant-Messages. Vollständige Entscheidung und Alternativen:
+[`decisions/0001-opencode-cost-integration.md`](decisions/0001-opencode-cost-integration.md).
+
 ---
 
 ## 4. OpenChamber installieren & konfigurieren
