@@ -421,6 +421,7 @@ Das Modul [`academicai/app.py`](../../academicai/app.py) kapselt die FastAPI-Anw
   - `GET /internal/cost-status` $\to$ `cost_status` (authentifiziert via `verify_key`)
   - `GET /v1/models` $\to$ `list_models` (authentifiziert via `verify_key`)
   - `POST /v1/chat/completions` $\to$ `chat_completions` (Request-Guards, Rate-Limiting, Tool-Emulation, Streaming, Humanisierung)
+  - `POST /v1/responses` $\to$ `responses` (OpenAI Responses API, authentifiziert via `verify_key`)
 - Stellt eine modulweite Singleton-Instanz `app = create_app()` bereit.
 
 ### Dynamische Attributauflösung (`_get_setting`, `_INITIAL_DEFAULTS`)
