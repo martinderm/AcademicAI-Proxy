@@ -78,6 +78,7 @@ $offlineTests = @(
     'tests/test_tool_emulation_unit.py',
     'tests/test_cost_monitoring_unit.py',
     'tests/test_cost_calculation_unit.py',
+    'tests/test_opencode_costs_unit.py',
     'tests/test_local_cost_tracker_unit.py',
     'tests/test_cost_headers.py',
     'tests/test_runtime_unit.py',

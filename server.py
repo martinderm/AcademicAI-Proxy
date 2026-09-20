@@ -175,6 +175,10 @@ from academicai.cost_calculation import (
 _calculate_request_cost = calculate_request_cost
 _get_model_catalog = get_model_catalog
 
+from academicai.opencode_costs import (
+    build_opencode_cost_map,
+)
+
 from academicai.local_cost_tracker import (
     get_local_cost_store,
     LocalCostStore,

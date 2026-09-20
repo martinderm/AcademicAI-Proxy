@@ -110,6 +110,9 @@ from .cost_calculation import (  # noqa: F401
     parse_model_costs,
     get_model_catalog,
 )
+from .opencode_costs import (  # noqa: F401
+    build_opencode_cost_map,
+)
 from .local_cost_tracker import (  # noqa: F401
     LocalCostStore,
     get_local_cost_store,
@@ -196,6 +199,7 @@ __all__ = [
     "ModelCatalog", "ModelEntry", "ModelPricing",
     "RequestCost", "calculate_request_cost", "parse_model_costs",
     "get_model_catalog",
+    "build_opencode_cost_map",
     "LocalCostStore", "get_local_cost_store",
 ]
 

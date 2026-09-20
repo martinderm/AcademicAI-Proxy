@@ -245,7 +245,7 @@ Das Modul [`academicai/cost_monitoring.py`](../../academicai/cost_monitoring.py)
 
 ---
 
-## 7. Lokale Kostenberechnung & Persistenter Aggregator ([`academicai/cost_calculation.py`](../../academicai/cost_calculation.py), [`academicai/local_cost_tracker.py`](../../academicai/local_cost_tracker.py))
+## 7. Lokale Kostenberechnung & Persistenter Aggregator ([`academicai/cost_calculation.py`](../../academicai/cost_calculation.py), [`academicai/opencode_costs.py`](../../academicai/opencode_costs.py), [`academicai/local_cost_tracker.py`](../../academicai/local_cost_tracker.py))
 
 Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigkeit vom geschützten AcademicAI-Endpunkt `/api/v1/cost/`:
 
@@ -277,6 +277,16 @@ Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigke
   - `X-AcademicAI-Completion-Tokens`: Tatsächliche Completion-Tokens.
   - `X-AcademicAI-Cost-Currency`: Währung (`"EUR"`).
   - `X-AcademicAI-Cost-Estimated`: `"true"` bei gestaffelten oder fehlenden Modellpreisen, sonst `"false"`.
+
+### opencode-kompatible Kostenzuordnung (`build_opencode_cost_map`)
+- **Reine Projektionsfunktion (`academicai/opencode_costs.py`):**
+  - Übersetzt den lokalen `ModelCatalog` in die **pro-1.000.000-Token**-Form, die opencode für seine Modellkonfiguration erwartet; keyed by Model-ID.
+  - `"input"` / `"output"`: per-Millionen-Token-Raten als `float`, abgeleitet aus den niedrigsten `input_cost_per_token` / `output_cost_per_token`-Baseline-Raten.
+  - `"context_over_200k"`: optional `{"input": float, "output": float}`, nur wenn das Modell eine `long_context`-Preisstufe in `pricing.tiers` besitzt (Werte aus der Tier-Stufe, nicht als Tier erfunden).
+  - `per_request_cost` hat kein opencode-Pendant und wird bewusst weggelassen.
+  - **Exakte Konversion (`Decimal`):** Die per-Token-Rate wird als `Decimal` mit `Decimal(1_000_000)` multipliziert und erst am Ende nach `float` gecastet, um Fließkomma-Rauschen (z. B. `1.4000000000000001`) zu vermeiden.
+  - **Reinheit:** Kein Netzwerk, kein Dateisystem, kein Zugriff auf das Katalog-Singleton (`get_model_catalog`); es wird ausschließlich der übergebene `catalog` gelesen.
+  - Re-exportiert über `academicai/__init__.py` und `server.py`.
 
 ### Persistenter lokaler Aggregator (`LocalCostStore`, `CostAggregationBucket`)
 - **Genau-einmal-Abrechnung (`record_request`):**
