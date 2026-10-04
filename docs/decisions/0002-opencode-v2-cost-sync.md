@@ -101,11 +101,12 @@ wiedergibt. Preishoheit und -berechnung bleiben im Proxy.
 - **Monatsstand bleibt proxy-seitig.** Kein neuer Endpoint; `GET
   /internal/cost-status` liefert unter `local_cost_tracking.this_month` einen
   Aggregations-Bucket (`request_count`, Prompt-/Completion-/Total-Tokens,
-  `input_cost`/`output_cost`/`request_cost`) für den laufenden UTC-Monat.
-  Intern ist der Bucket unter einem `YYYY-MM`-Monatsschlüssel abgelegt; der
-  Reset erfolgt implizit beim Monatswechsel (UTC), da nur der aktuelle Monat
-  gefüllt wird. Die Umstellung der Anzeige auf Lokalzeit (`02:00`) ist ein
-  offenes Human-Gate.
+  `input_cost`/`output_cost`/`request_cost`) für den laufenden
+  **Wien-Lokalmonat**. Intern ist der Bucket unter einem `YYYY-MM`-Monatsschlüssel
+  abgelegt; der Reset erfolgt implizit zum Monatswechsel um **00:00 Ortszeit
+  (Europe/Vienna)**, da nur der aktuelle Monat gefüllt wird (Human-Gate
+  „Ortszeit Wien" durch den User 2026-10-04 entschieden; `today` folgt
+  derselben Lokalzeit-Semantik; Zeitstempel-/`updated_at`-Felder bleiben UTC).
 
 ## Verifikation
 

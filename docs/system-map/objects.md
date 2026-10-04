@@ -313,8 +313,8 @@ Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigke
   - Bucht Tokens und Kosten für non-streaming und streaming Anfragen exakt einmal.
 - **Aggregationsdimensionen:**
   - `all_time`: Gesamtsummen seit Aufzeichnung.
-  - `today`: Aufgeschlüsselt nach aktuellem UTC-Tag (`YYYY-MM-DD`).
-  - `this_month`: Aufgeschlüsselt nach aktuellem UTC-Monat (`YYYY-MM`).
+  - `today`: Aufgeschlüsselt nach aktuellem **Wien-Lokaltag** (`YYYY-MM-DD`; DST-korrekt via `local_day_month_keys`, CEST UTC+2 / CET UTC+1; bis R2-T04: UTC).
+  - `this_month`: Aufgeschlüsselt nach aktuellem **Wien-Lokalmonat** (`YYYY-MM`; impliziter Reset zum 1. um 00:00 Ortszeit).
   - `by_model`: Aufgeschlüsselt nach Modell-Identifikator.
   - `by_client`: Aufgeschlüsselt nach anonymisiertem SHA-256 Client-Hash (`client_<hash[:8]>`).
 - **Datenschutzkonformer Ringpuffer (`recent_requests`):**

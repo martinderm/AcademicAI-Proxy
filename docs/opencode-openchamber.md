@@ -241,10 +241,9 @@ bliebe daher bei `0`. Preishoheit und -berechnung liegen beim Proxy:
   nur für neue Assistant-Messages (Alt-Sessions bleiben bei `0`).
 - **Monatsstand:** kein neuer Endpoint; `GET /internal/cost-status` liefert
   unter `local_cost_tracking.this_month` einen Aggregations-Bucket
-  (`request_count`, Tokens, `costs`) für den laufenden UTC-Monat, intern unter
-  einem `YYYY-MM`-Monatsschlüssel abgelegt. Der Reset erfolgt implizit beim
-  Monatswechsel (UTC). Die Umstellung der Anzeige auf Lokalzeit (`02:00`)
-  bleibt offen.
+  (`request_count`, Tokens, `costs`) für den laufenden **Wien-Lokalmonat**,
+  intern unter einem `YYYY-MM`-Monatsschlüssel abgelegt. Der Reset erfolgt
+  implizit zum Monatswechsel um **00:00 Ortszeit (Europe/Vienna, DST-korrekt)**.
 
 ---
 

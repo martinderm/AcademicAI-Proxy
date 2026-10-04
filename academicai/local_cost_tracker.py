@@ -17,7 +17,7 @@ import tempfile
 import threading
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -49,6 +49,39 @@ def hash_client_key(key: Optional[str]) -> str:
     clean_key = str(key).strip()
     h = hashlib.sha256(clean_key.encode("utf-8")).hexdigest()[:8]
     return f"client_{h}"
+
+
+def _last_sunday(year: int, month: int) -> int:
+    """Day-of-month of the last Sunday in ``month`` (March/October both have 31 days)."""
+    last_day = 31
+    weekday = datetime(year, month, last_day).weekday()  # Monday=0 .. Sunday=6
+    return last_day - ((weekday + 1) % 7)
+
+
+def local_day_month_keys(now: Optional[datetime] = None) -> tuple[str, str]:
+    """
+    Returns ``(YYYY-MM-DD, YYYY-MM)`` for the Europe/Vienna local calendar day/month.
+
+    Pure and dependency-free (no ``tzdata``/``zoneinfo``): Vienna's DST is modelled
+    with the documented fixed offset rule. CEST is UTC+2 from the last Sunday of
+    March 01:00 UTC until the last Sunday of October 01:00 UTC; CET is UTC+1
+    otherwise. Naive datetimes are interpreted as UTC, aware datetimes are
+    converted to UTC first, and ``None`` reads the current module clock in UTC.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+
+    year = now.year
+    dst_start = datetime(year, 3, _last_sunday(year, 3), 1, 0, tzinfo=timezone.utc)
+    dst_end = datetime(year, 10, _last_sunday(year, 10), 1, 0, tzinfo=timezone.utc)
+    offset_hours = 2 if dst_start <= now < dst_end else 1
+
+    local = now + timedelta(hours=offset_hours)
+    return local.strftime("%Y-%m-%d"), local.strftime("%Y-%m")
 
 
 @dataclass
@@ -232,8 +265,11 @@ class LocalCostStore:
             return
 
         now_utc = datetime.now(timezone.utc)
-        today_str = now_utc.strftime("%Y-%m-%d")
-        month_str = now_utc.strftime("%Y-%m")
+        # Day/month buckets are keyed by the Vienna local calendar; the ring-buffer
+        # timestamp and persisted updated_at below stay UTC. Older UTC-keyed buckets
+        # are intentionally not migrated: they remain readable, and local-keyed
+        # buckets are created on first record.
+        today_str, month_str = local_day_month_keys(now_utc)
         client_id = hash_client_key(client_key)
 
         with self._lock:
@@ -279,8 +315,7 @@ class LocalCostStore:
     def get_status_payload(self) -> dict[str, Any]:
         with self._lock:
             now_utc = datetime.now(timezone.utc)
-            today_str = now_utc.strftime("%Y-%m-%d")
-            month_str = now_utc.strftime("%Y-%m")
+            today_str, month_str = local_day_month_keys(now_utc)
 
             today_bucket = self._today.get(today_str, CostAggregationBucket())
             month_bucket = self._this_month.get(month_str, CostAggregationBucket())
