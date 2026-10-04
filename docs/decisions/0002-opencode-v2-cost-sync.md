@@ -39,8 +39,12 @@ wiedergibt. Preishoheit und -berechnung bleiben im Proxy.
 
 1. Der **Proxy synchronisiert** die statischen `cost`-Felder in die **globale
    opencode-Config** (`provider.academicai.models.<id>.cost`) — kein Plugin.
-2. Zielpfad: per Default home-relativ `~/.config/opencode/opencode.json`;
-   Override über die Umgebungsvariable `ACADEMICAI_OPENCODE_CONFIG_FILE`.
+2. Zielpfad-Auflösung (`_default_opencode_config_path`):
+   1. Override-Umgebungsvariable `ACADEMICAI_OPENCODE_CONFIG_FILE` (setzt den
+      Pfad vollständig, gewinnt immer);
+   2. `XDG_CONFIG_HOME` (nicht-leer) → `<XDG>/opencode/opencode.json`
+      (das ist auf dem Einsatzhost die reale Config-Lage);
+   3. sonst home-relativ `~/.config/opencode/opencode.json`.
 3. Der Sync (`academicai/opencode_config_sync.py`, `sync_opencode_config`) ist
    **idempotent** (nur Schreiben bei tatsächlicher Byte-Änderung) und **atomar**
    (`tempfile` + `fsync` + `os.replace` mit Windows-Sharing-Retry).

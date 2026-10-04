@@ -119,14 +119,33 @@ _sync_opencode_config = sync_opencode_config
 # and non-standard installs); otherwise the documented global opencode config
 # location is used. No absolute host path is baked into the source.
 _OPENCODE_CONFIG_ENV_VAR = "ACADEMICAI_OPENCODE_CONFIG_FILE"
+_OPENCODE_XDG_CONFIG_ENV_VAR = "XDG_CONFIG_HOME"
 _OPENCODE_CONFIG_RELATIVE_PARTS = (".config", "opencode", "opencode.json")
+# Sub-path appended to a set ``XDG_CONFIG_HOME``, mirroring the XDG base
+# directory layout (``$XDG_CONFIG_HOME/opencode/opencode.json``).
+_OPENCODE_XDG_RELATIVE_PARTS = ("opencode", "opencode.json")
 
 
 def _default_opencode_config_path() -> Path:
-    """Resolve the global opencode config path (env override, else default)."""
+    """
+    Resolve the global opencode config path.
+
+    Resolution hierarchy:
+
+    1. ``ACADEMICAI_OPENCODE_CONFIG_FILE`` when set to a non-blank value; leading
+       and trailing whitespace is stripped and a blank value is treated as unset.
+    2. ``XDG_CONFIG_HOME`` when set to a non-blank value, as
+       ``<XDG_CONFIG_HOME>/opencode/opencode.json``.
+    3. ``Path.home()/.config/opencode/opencode.json`` otherwise.
+
+    Always returns a :class:`pathlib.Path`; no file is read or written here.
+    """
     override = (os.environ.get(_OPENCODE_CONFIG_ENV_VAR) or "").strip()
     if override:
         return Path(override)
+    xdg_config_home = (os.environ.get(_OPENCODE_XDG_CONFIG_ENV_VAR) or "").strip()
+    if xdg_config_home:
+        return Path(xdg_config_home).joinpath(*_OPENCODE_XDG_RELATIVE_PARTS)
     return Path.home().joinpath(*_OPENCODE_CONFIG_RELATIVE_PARTS)
 
 

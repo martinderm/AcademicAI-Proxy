@@ -215,8 +215,10 @@ bliebe daher bei `0`. Preishoheit und -berechnung liegen beim Proxy:
    v1-Plugin-Hooks `config`/`provider.models` nicht mehr auf. Der Proxy
    schreibt die statischen `cost`-Felder daher direkt in die globale
    opencode-Config (`provider.academicai.models.<id>.cost`):
-   - Zielpfad per Default home-relativ `~/.config/opencode/opencode.json`;
-     Override über die Umgebungsvariable `ACADEMICAI_OPENCODE_CONFIG_FILE`.
+   - Zielpfad-Auflösung: Override `ACADEMICAI_OPENCODE_CONFIG_FILE` →
+     `XDG_CONFIG_HOME/opencode/opencode.json` (nicht-leer) →
+     `~/.config/opencode/opencode.json` (auf dem Einsatzhost greift die
+     XDG-Stufe: User-Config-Verzeichnis, siehe Pfad-Tabelle unten).
    - Der Sync läuft best-effort beim Proxy-Start (nach `write_pid_file()`);
      opencode 2 beobachtet die Config (`config.updated`) und lädt sie zur
      Laufzeit neu.
