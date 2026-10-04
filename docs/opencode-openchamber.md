@@ -205,26 +205,46 @@ opencode models academicai
 ### Kosten-Anzeige (`$ Spent`)
 
 opencode kennt für Custom-Provider keine Preise; der Session-Zähler `$ Spent`
-bliebe daher bei `0`. Der Proxy liefert die Preise, ein Plugin injiziert sie:
+bliebe daher bei `0`. Preishoheit und -berechnung liegen beim Proxy:
 
 1. **Proxy-Endpoint** (authentifiziert via `verify_key`):
    `GET /internal/opencode-models` liefert `{"currency", "models"}` mit Raten
    pro 1.000.000 Token (inkl. `context_over_200k` bei gestaffelten Modellen).
-2. **Plugin installieren** (Details: [`../integrations/opencode/README.md`](../integrations/opencode/README.md)):
-   - Variante A: `academicai-cost-plugin.js` nach `~/.config/opencode/plugins/`
-     kopieren oder symlinken (Auto-Discovery).
-   - Variante B: im `plugin`-Array der `opencode.json` referenzieren.
-3. **Umgebung:** `ACADEMICAI_PROXY_API_KEY` muss im opencode-Prozess gesetzt
-   sein. Optional: `ACADEMICAI_PROXY_BASE_URL` (Default
-   `http://127.0.0.1:11435`) und `ACADEMICAI_OPENCODE_PROVIDER` (Default
-   `academicai`).
+   Der Endpoint bleibt als Preisquelle bestehen.
+2. **Config-Sync statt Plugin (opencode ≥ 2.0):** opencode 2.0.22 ruft die
+   v1-Plugin-Hooks `config`/`provider.models` nicht mehr auf. Der Proxy
+   schreibt die statischen `cost`-Felder daher direkt in die globale
+   opencode-Config (`provider.academicai.models.<id>.cost`):
+   - Zielpfad per Default home-relativ `~/.config/opencode/opencode.json`;
+     Override über die Umgebungsvariable `ACADEMICAI_OPENCODE_CONFIG_FILE`.
+   - Der Sync läuft best-effort beim Proxy-Start (nach `write_pid_file()`);
+     opencode 2 beobachtet die Config (`config.updated`) und lädt sie zur
+     Laufzeit neu.
+   - Manueller Lauf:
+     `python -m academicai.opencode_config_sync --config <pfad>`
+     (Exit `0` bei Erfolg/No-op, `1` bei Parse-/Schreibfehler; genau eine
+     JSON-Zeile auf stdout).
+   - Details und Entscheidung:
+     [`decisions/0002-opencode-v2-cost-sync.md`](decisions/0002-opencode-v2-cost-sync.md).
+3. **opencode 1.18.x (Legacy):** Dort übernimmt weiterhin das JS-Plugin
+   (Details: [`../integrations/opencode/README.md`](../integrations/opencode/README.md)).
 
-Grenzen: Die Werte sind EUR, opencode rendert `$` (bewusst 1:1 ohne
-Umrechnung); `per_request_cost` und Cache-Preise sind im opencode-Schema nicht
-abbildbar; opencode 1.18.31 wendet `context_over_200k` bei der
-Session-Kostenrechnung nicht an; die Anzeige gilt nur für neue
-Assistant-Messages. Vollständige Entscheidung und Alternativen:
-[`decisions/0001-opencode-cost-integration.md`](decisions/0001-opencode-cost-integration.md).
+**`$ Spent`-Semantik (opencode 2.0.22):**
+
+- opencode rechnet
+  `(nonCacheInput·input + cacheRead·cache_read + (output+reasoning)·output) / 1e6`.
+- `context_over_200k` wird als `tier {type: "context", size: 200000}` angewandt
+  (hermetisch: `300000/500` auf `gpt-5.5` → `3.32475` = `11.0/49.5`).
+- Die Werte sind EUR, opencode rendert `$` (bewusst 1:1 ohne Umrechnung).
+- Cache-Preise bleiben `0` → `$ Spent` unterschätzt bei Cache-Hits.
+- `per_request_cost` ist im opencode-Schema nicht abbildbar; die Anzeige gilt
+  nur für neue Assistant-Messages (Alt-Sessions bleiben bei `0`).
+- **Monatsstand:** kein neuer Endpoint; `GET /internal/cost-status` liefert
+  unter `local_cost_tracking.this_month` einen Aggregations-Bucket
+  (`request_count`, Tokens, `costs`) für den laufenden UTC-Monat, intern unter
+  einem `YYYY-MM`-Monatsschlüssel abgelegt. Der Reset erfolgt implizit beim
+  Monatswechsel (UTC). Die Umstellung der Anzeige auf Lokalzeit (`02:00`)
+  bleibt offen.
 
 ---
 

@@ -1,9 +1,15 @@
 # ADR 0001: AcademicAI-Kosten im opencode Session-Panel (`$ Spent`)
 
-- **Status:** Accepted
+> **Abgelöst für opencode ≥ 2.0 durch [ADR 0002](0002-opencode-v2-cost-sync.md).**
+> In opencode 2.0.22 werden die v1-Plugin-Hooks `config` und `provider.models`
+> nicht mehr aufgerufen; ab opencode 2.0 übernimmt der Proxy-Config-Sync die
+> Kostenpflege. Die hier dokumentierte Plugin-Mechanik gilt nur noch für
+> **opencode 1.18.x**.
+
+- **Status:** Accepted (für opencode 1.18.x; für opencode ≥ 2.0 ersetzt durch [ADR 0002](0002-opencode-v2-cost-sync.md))
 - **Datum:** 2026-09-20
 - **Kontext:** AcademicAI-Proxy / opencode-Integration
-- **Betroffene Artefakte:** `academicai/opencode_costs.py`, `GET /internal/opencode-models`, `integrations/opencode/`
+- **Betroffene Artefakte:** `academicai/opencode_costs.py`, `GET /internal/opencode-models`, `integrations/opencode/` (Plugin-Pfad, opencode 1.18.x)
 
 ## Kontext
 
@@ -63,20 +69,26 @@ widerspiegeln. Preishoheit und -berechnung bleiben im Proxy.
   - Anzeige ist `$`, Werte sind EUR (1:1).
   - `per_request_cost` sowie Cache-Preise sind im opencode-Cost-Schema nicht
     abbildbar; `$ Spent` kann unterschätzen.
-  - `context_over_200k` wird von opencode 1.18.31 bei der Kostenrechnung nicht
-    angewandt (T05 hermetisch verifiziert); >200k-Requests laufen zu
-    Baseline-Raten. Das Feld wird schema-konform weiter injiziert
-    (zukunftssicher).
-  - Long-Context-Stufen sind auf 1.18.31 für Custom-Provider generell nicht
-    abbildbar: auch das models.dev-Format `cost.tiers` (mit
-    `tier: {type: "context", size: N}`) wird ignoriert (hermetisch verifiziert,
+  - `context_over_200k`: Auf **opencode 1.18.31** wurde das Feld bei der
+    Kostenrechnung nicht angewandt (T05, hermetisch verifiziert — historischer
+    Befund); >200k-Requests liefen dort zu Baseline-Raten. Auf **opencode
+    2.0.22** baut opencode daraus `tier {type: "context", size: 200000}` und
+    wendet die Long-Context-Rate an (hermetisch: `300000/500` auf `gpt-5.5` →
+    `3.32475` = `11.0/49.5`; siehe [ADR 0002](0002-opencode-v2-cost-sync.md)).
+    Das Feld bleibt schema-konform injiziert.
+  - Long-Context-Stufen (`cost.tiers`) waren auf **1.18.31** für Custom-Provider
+    generell nicht abbildbar: auch das models.dev-Format `cost.tiers` (mit
+    `tier: {type: "context", size: N}`) wurde ignoriert (hermetisch verifiziert,
     300k-Input-Test). Praktische Auswirkung ~0, solange der Client-Standard
     `limit.context: 128000` gilt, da Tier 2 dann nie erreicht wird.
-    **Follow-up:** Bei opencode V2 (dev mappt `cost.tiers`) Endpoint/Plugin um
-    `tiers` mit `size: 128000` erweitern und re-verifizieren.
+    Auf **opencode 2.0.22** wirkt die Tier-/`context_over_200k`-Logik exakt
+    (siehe [ADR 0002](0002-opencode-v2-cost-sync.md)).
+    **Follow-up erledigt:** Der V2-Pfad ist mit ADR 0002 umgesetzt.
   - Wirkt nur für neue Assistant-Messages; Alt-Sessions bleiben bei `0`.
-- **Wartung:** Das Plugin ist versionengebunden an opencodes Hook-API; bei
-  opencode-Upgrades ist der `config`-Hook zu prüfen (Test: `node --test`).
+- **Wartung:** Das Plugin ist versionengebunden an opencodes Hook-API und gilt
+  nur noch für **opencode 1.18.x**. Ab opencode 2.0 übernimmt der
+  Proxy-Config-Sync ([ADR 0002](0002-opencode-v2-cost-sync.md)); die
+  Plugin-Tests (`node --test`) bleiben für Bestandsinstallationen erhalten.
 
 ## Verifikation
 

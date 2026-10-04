@@ -8,7 +8,7 @@
 
 ## 1. Systemübersicht
 
-Der **AcademicAI Proxy** ist ein lokaler HTTP-Reverse-Proxy (FastAPI/Uvicorn), der das universitäre Backend von [AcademicAI](https://www.acomarket.at/de/portfolio/projekte/academic-ai) als OpenAI-kompatible API auf Port `11435` bereitstellt. Er emuliert Function Calling / Tool Calling für Agenten-Harnesses (wie OpenClaw, Antigravity, Codex, OpenCode), da das Backend selbst keine nativen Tools unterstützt. Für OpenCode liefert der Endpoint `GET /internal/opencode-models` zusätzlich die Modellpreise, die das Client-Plugin `integrations/opencode/` in den Session-Kostenzähler (`$ Spent`) injiziert.
+Der **AcademicAI Proxy** ist ein lokaler HTTP-Reverse-Proxy (FastAPI/Uvicorn), der das universitäre Backend von [AcademicAI](https://www.acomarket.at/de/portfolio/projekte/academic-ai) als OpenAI-kompatible API auf Port `11435` bereitstellt. Er emuliert Function Calling / Tool Calling für Agenten-Harnesses (wie OpenClaw, Antigravity, Codex, OpenCode), da das Backend selbst keine nativen Tools unterstützt. Für OpenCode liefert der Endpoint `GET /internal/opencode-models` zusätzlich die Modellpreise. Auf **opencode 1.18.x** injiziert das Client-Plugin `integrations/opencode/` sie in den Session-Kostenzähler (`$ Spent`); ab **opencode ≥ 2.0** schreibt der Proxy-Config-Sync die Preise direkt in die globale opencode-Config ([ADR 0002](../decisions/0002-opencode-v2-cost-sync.md)).
 
 ```
 ┌──────────────────────────────────────────────┐

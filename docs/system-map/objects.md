@@ -306,7 +306,7 @@ Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigke
   - `currency` stammt aus `catalog.currency` (Top-Level); `models` ist das Ergebnis von `build_opencode_cost_map(catalog)`.
   - Alle Raten sind reine JSON-Zahlen (`float`) — durch die `Decimal`-Konversion in `build_opencode_cost_map` gelangt kein `Decimal` in die Response.
   - Nicht authentifizierte Aufrufe liefern `401` mit `{"detail": "Unauthorized"}`.
-  - **Konsument (Client-Artefakt):** [`integrations/opencode/academicai-cost-plugin.js`](../../integrations/opencode/academicai-cost-plugin.js) ruft den Endpoint beim opencode-Start ab und injiziert die Raten per `config`-Hook als `cost` in die konfigurierten `academicai`-Modelle (Details und Grenzen: [`../decisions/0001-opencode-cost-integration.md`](../decisions/0001-opencode-cost-integration.md)). Das Plugin verändert keine Proxy-Objekte oder -Prozesse.
+  - **Konsument (Client-Artefakt, opencode-versionsabhängig):** Auf **opencode ≥ 2.0** projiziert der Proxy-Config-Sync ([`academicai/opencode_config_sync.py`](../../academicai/opencode_config_sync.py)) die Katalogpreise direkt (über `build_opencode_cost_map`) in die globale opencode-Config; die Plugin-Hooks werden dort nicht mehr aufgerufen (siehe §15 und [`../decisions/0002-opencode-v2-cost-sync.md`](../decisions/0002-opencode-v2-cost-sync.md)). Auf **opencode 1.18.x** ruft weiterhin [`integrations/opencode/academicai-cost-plugin.js`](../../integrations/opencode/academicai-cost-plugin.js) den Endpoint beim opencode-Start ab und injiziert die Raten per `config`-Hook als `cost` in die konfigurierten `academicai`-Modelle (Details und Grenzen: [`../decisions/0001-opencode-cost-integration.md`](../decisions/0001-opencode-cost-integration.md)). Beide Konsumenten verändern keine Proxy-Objekte oder -Prozesse.
 
 ### Persistenter lokaler Aggregator (`LocalCostStore`, `CostAggregationBucket`)
 - **Genau-einmal-Abrechnung (`record_request`):**
@@ -373,10 +373,10 @@ Das Modul [`academicai/logging_config.py`](../../academicai/logging_config.py) k
 - **Formatter (`log_formatter`):**
   - Standardisiertes Zeit- und Level-Format: `%(asctime)s %(levelname)s %(message)s`.
 - **Info File Handler (`info_handler`):**
-  - `TimedRotatingFileHandler` auf Pfad `LOG_FILE_PATH` (Default: `server.log`, tägliche Rotation `when="D"`, `interval=1`, 30 Tage Retention, `encoding="utf-8"`).
+  - `TimedRotatingFileHandler` auf Pfad `LOG_FILE_PATH` (Default: `server.log`, tägliche Rotation `when="D"`, `interval=1`, 30 Tage Retention, `encoding="utf-8"`, `delay=True` — Datei entsteht erst beim ersten Log-Record).
   - Minimum Level: `level` (Default: `logging.INFO`).
 - **Error File Handler (`error_handler`):**
-  - `TimedRotatingFileHandler` auf Pfad `ERR_FILE_PATH` (Default: `server.err.log`, tägliche Rotation `when="D"`, `interval=1`, 30 Tage Retention, `encoding="utf-8"`).
+  - `TimedRotatingFileHandler` auf Pfad `ERR_FILE_PATH` (Default: `server.err.log`, tägliche Rotation `when="D"`, `interval=1`, 30 Tage Retention, `encoding="utf-8"`, `delay=True` — Datei entsteht erst beim ersten Log-Record).
   - Minimum Level: `logging.ERROR`.
 - **Console Handler (`console_handler`):**
   - `logging.StreamHandler(sys.stdout)` für direkte Terminal- und Container-Ausgabe mit Level `level` (Default: `logging.INFO`).
@@ -541,4 +541,35 @@ Das Root-Skript [`test_models_connectivity.py`](../../test_models_connectivity.p
   - Zeigt alle verfügbaren Modelle tabellarisch mit Kontextgröße, maximalem Token-Limit und normalisierten Preisen in `€/1M` an, ohne Test-Prompts abzufeuern.
 - **Selektives Filtern (`--model <name>` / `-m <name>`):**
   - Ermöglicht gezieltes Testen einzelner Modelle oder Modell-Familien (z.B. `-m gpt-5-mini` oder `-m claude`).
+
+---
+
+## 15. opencode-Config-Sync (opencode V2) ([`academicai/opencode_config_sync.py`](../../academicai/opencode_config_sync.py))
+
+Das Modul [`academicai/opencode_config_sync.py`](../../academicai/opencode_config_sync.py) hält die statischen `cost`-Felder der globalen opencode-Config mit dem lokalen `ModelCatalog` synchron (Ersatz für die Plugin-Mechanik ab opencode 2.0; siehe [`../decisions/0002-opencode-v2-cost-sync.md`](../decisions/0002-opencode-v2-cost-sync.md)). Es ist seiteneffekt-begrenzt und wiederverwendet die Preisprojektion aus [`academicai/opencode_costs.py`](../../academicai/opencode_costs.py).
+
+### Ergebnisobjekt (`SyncResult`)
+- **Frozen Dataclass** mit `changed: bool`, `patched_models: list[str]`, `plugin_entries_removed: int` und `reason: str`.
+- **`reason`-Werte:** `written` / `unchanged` (Erfolg) sowie `missing_file`, `read_error`, `decode_error`, `parse_error`, `not_an_object`, `missing_models_block` (No-op-Fehlerpfade ohne Write).
+
+### Reine Projektion (`build_cost_patch`)
+- **`build_cost_patch(catalog)`** delegiert an `academicai.opencode_costs.build_opencode_cost_map` und liefert das Mapping `model_id → cost` (pro 1.000.000 Token, inkl. optionalem `context_over_200k`). Keine Duplizierung der Preislogik.
+
+### Synchronisation (`sync_opencode_config`)
+- **Signatur:** `sync_opencode_config(path, catalog) -> SyncResult`.
+- Liest die Datei als **reines JSON**. Für jede ID unter `provider.academicai.models`, die im Katalogpreis-Mapping vorkommt, wird `models[id].cost` gesetzt; unbekannte IDs bleiben unverändert, kein Modell wird angelegt.
+- Nur `dict`-Einträge unter `provider.academicai.models` werden gepatcht; Nicht-Objekt-Einträge werden übersprungen.
+- **Idempotenz:** Geschrieben wird nur, wenn sich die serialisierten Bytes tatsächlich ändern (zweiter Lauf = byte-identischer No-op).
+- **Atomares Schreiben:** `tempfile` + `flush` + `os.fsync` + `os.replace` mit Windows-Sharing-Retry (5 Versuche, 20 ms); stabil `utf-8` / `\n`.
+- **Dead-Plugin-Entry-Removal:** `plugin`-Einträge, deren forward-slash-normalisierter Pfad auf eine Datei unter `integrations/opencode/` zeigt, werden entfernt; eine leere Liste bleibt als `[]` bestehen.
+- **Fehlerisolierung:** Fehlende/unlesbare/undekodierbare/unparsbare Datei, Nicht-Objekt-Payload oder fehlender `provider.academicai.models`-Block → strukturierte Warnung (`event: opencode_config_sync`), **kein Write**, keine Exception.
+
+### CLI (`main`)
+- **Aufruf:** `python -m academicai.opencode_config_sync --config <pfad>`.
+- **Vertrag:** Exit `0` bei Erfolg/No-op mit exakt einer JSON-Zeile (Felder `changed`, `patched_models`, `plugin_entries_removed`, `reason`, kompakt via `separators=(",", ":")`) auf stdout; Exit `1` bei Parse-/Schreibfehler mit klarer Meldung auf stderr (kein Traceback); Argumentfehler via `argparse` (Exit `2`).
+- **Logging-Isolation:** `_isolate_cli_logging()` hängt geerbte Root-/Uvicorn-Handler ab und schließt sie, damit der CLI-Prozess keine `server.log`/`server.err.log` anlegt und stdout für die eine JSON-Zeile frei bleibt; ein `NullHandler` verhindert `lastResort`-Ausgaben.
+
+### Pfadauflösung & Runtime-Kopplung
+- Die globale opencode-Config wird in [`academicai/app.py`](../../academicai/app.py) über `_default_opencode_config_path()` aufgelöst: Env-Override `ACADEMICAI_OPENCODE_CONFIG_FILE`, sonst home-relativ `~/.config/opencode/opencode.json` (keine absoluten Host-Pfade im Quellcode).
+- Der Start-Sync (`run_opencode_config_sync`) läuft best-effort im Lifespan; siehe [`processes.md`](processes.md) und [`effects.md`](effects.md).
 

@@ -1,5 +1,13 @@
 # AcademicAI opencode Cost Plugin
 
+> **Nur für opencode 1.18.x.** Ab opencode 2.0 werden die v1-Plugin-Hooks
+> (`config`, `provider.models`) nicht mehr aufgerufen (2.0.22 verlangt zudem
+> Verzeichnis-Pfade im `plugin`-Array). Der AcademicAI-Proxy synchronisiert die
+> `cost`-Felder stattdessen direkt in die globale opencode-Config; dieses Plugin
+> bleibt nur für **opencode-1.18.x-Bestandsinstallationen** erhalten. Details,
+> Formel `(nonCacheInput·input + cacheRead·cache_read + (output+reasoning)·output)/1e6`
+> und Migration: [ADR 0002](../../docs/decisions/0002-opencode-v2-cost-sync.md).
+
 opencode kennt die Token-Preise des Custom-Providers `academicai` nicht. Ohne
 `cost`-Felder bleibt der Session-Zähler `$ Spent` bei `0`. Dieses Plugin lädt
 beim Start die Modellpreise des AcademicAI-Proxy und injiziert sie in die
@@ -83,7 +91,7 @@ Timeout, Nicht-2xx-Status oder ungültiger Antwort wird nur eine Warnung
 ausgegeben und die Konfiguration unverändert gelassen. opencode startet in
 jedem Fall.
 
-## Semantik & Grenzen (Semantics & limits)
+## Semantik & Grenzen (Semantics & limits, opencode 1.18.x)
 
 - **EUR wird als USD dargestellt.** Der Proxy liefert `currency: "EUR"`; opencode
   rendert seinerseits `$ Spent` und rechnet nicht um. Die Beträge erscheinen
@@ -93,21 +101,23 @@ jedem Fall.
 - **Keine Cache-Preise.** `cache_read`/`cache_write` werden nicht injiziert, da
   der Proxy keine Cache-Preisstufen kennt. Greift beim Modell Caching, kann
   `$ Spent` den tatsächlichen Aufwand unterschätzen.
-- **`context_over_200k` wird von opencode 1.18.31 nicht angewandt.** Das Feld
-  wird schema-konform weiterhin injiziert (zukunftssicher), aber opencode
-  1.18.31 ignoriert es bei der Session-Kostenrechnung: Requests mit mehr als
-  200k Input-Tokens werden mit den Baseline-Raten berechnet und dadurch zu
-  niedrig geschätzt. Der Proxy meldet die Long-Context-Stufe ab 128k.
-  (Hermetisch verifiziert: 300k Input / 500 Output auf `gpt-5.5` ergab exakt
-  den Baseline-Preis, nicht den Long-Context-Preis.)
-- **Auch das models.dev-Format `cost.tiers` greift in 1.18.31 nicht.** Eine
+- **`context_over_200k` wurde von opencode 1.18.31 nicht angewandt.** Das Feld
+  bleibt schema-konform injiziert; 1.18.31 ignorierte es jedoch bei der
+  Session-Kostenrechnung, wodurch Requests mit mehr als 200k Input-Tokens zu
+  niedrig (Baseline) geschätzt wurden. Der Proxy meldet die Long-Context-Stufe
+  ab 128k. (Hermetisch verifiziert: 300k Input / 500 Output auf `gpt-5.5` ergab
+  exakt den Baseline-Preis, nicht den Long-Context-Preis — historischer Befund.)
+  Auf **opencode 2.0.22** wirkt `context_over_200k` als
+  `tier {type: "context", size: 200000}`; dort übernimmt der Proxy-Config-Sync
+  (siehe [ADR 0002](../../docs/decisions/0002-opencode-v2-cost-sync.md)).
+- **Auch das models.dev-Format `cost.tiers` griff auf 1.18.31 nicht.** Eine
   Konfiguration mit `tiers: [{ "input": 11.0, "output": 49.5, "tier": { "type":
-  "context", "size": 200000 } }]` ergab im selben 300k-Test ebenfalls exakt den
-  Baseline-Preis. Tier-Genauigkeit ist für Custom-Provider auf 1.18.31 daher
+  "context", "size": 200000 } }]` ergab im selben 300k-Test exakt den
+  Baseline-Preis. Tier-Genauigkeit war für Custom-Provider auf 1.18.31 daher
   nicht abbildbar; solange der Client-Standard `limit.context: 128000` gilt,
   wird die Long-Context-Stufe ohnehin nie erreicht und die Baseline ist exakt.
-  Bei opencode V2 (dev mappt `cost.tiers` mit `tier.size`) ist eine exakte
-  Abbildung nachrüstbar.
+  Auf **opencode 2.0.22** mappt opencode `tier.size` korrekt; dort liefert der
+  Proxy-Config-Sync die exakte Abbildung ([ADR 0002](../../docs/decisions/0002-opencode-v2-cost-sync.md)).
 - **Vorhandenes `cost` wird überschrieben.** Ein bereits am Modell
   konfiguriertes `cost`-Feld wird durch den injizierten Wert ersetzt.
 

@@ -166,6 +166,7 @@ opencode berechnet Session-Kosten aus `model.cost × tokens`. Für den Custom-Pr
   ```
   Für gestaffelte Modelle kommt zusätzlich `context_over_200k` hinzu.
 - **opencode-Plugin** [`integrations/opencode/academicai-cost-plugin.js`](../integrations/opencode/academicai-cost-plugin.js) ruft diesen Endpoint beim Start auf und injiziert `cost` in die konfigurierten `academicai`-Modelle. Installation und Optionen: [`integrations/opencode/README.md`](../integrations/opencode/README.md).
+- **opencode 2.x nutzt statt des Plugins den Proxy-Config-Sync:** der Proxy schreibt beim Start die `cost`-Felder direkt in die globale opencode-Config (Begründung und Mechanik: [ADR 0002](docs/decisions/0002-opencode-v2-cost-sync.md)); das Plugin bleibt nur für 1.18.x-Bestandsinstallationen relevant.
 
 Grenzen (bewusst, siehe ADR [`docs/decisions/0001-opencode-cost-integration.md`](../docs/decisions/0001-opencode-cost-integration.md)):
 

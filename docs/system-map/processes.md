@@ -16,7 +16,8 @@ Der Server-Lifecycle wird modern über FastAPI Lifespan Events gesteuert:
        ▼
  1. Lifespan Startup (academicai/app.py: lifespan):
     ├─ validate_config() (Proxy-API-Key Integritätsprüfung)
-    └─ write_pid_file() (Registrierung der aktuellen PID in server.pid)
+    ├─ write_pid_file() (Registrierung der aktuellen PID in server.pid)
+    └─ run_opencode_config_sync() (Best-effort-Sync der opencode-Config; Fehler → strukturierte Warnung, Startup läuft weiter)
        │
        ▼
   2. Request Handling Phase (Active HTTP Server):
@@ -179,7 +180,7 @@ Das Logging-Subsystem wird zentral über `configure_logging()` orchestriert:
 2. **Sauberes Teardown existierender Handler (`close_handlers`):**
    - Schließt offene File-Handler und dereferenziert sie vom Root-Logger sowie allen Uvicorn-Loggern, um gesperrte Dateihandles unter Windows zu vermeiden.
 3. **Handler-Initialisierung & Root-Logger-Konfiguration:**
-   - Instanziiert `TimedRotatingFileHandler` für Standard-Logs (täglich, 30 Tage Retention, UTF-8) und Error-Logs (täglich, 30 Tage Retention, Level `ERROR`, UTF-8).
+   - Instanziiert `TimedRotatingFileHandler` für Standard-Logs (täglich, 30 Tage Retention, UTF-8, `delay=True`) und Error-Logs (täglich, 30 Tage Retention, Level `ERROR`, UTF-8, `delay=True`); mit `delay=True` entsteht die Log-Datei erst beim ersten Log-Record.
    - Instanziiert `StreamHandler(sys.stdout)` für Konsolen-Ausgaben.
    - Formatiert alle Handler mit `%(asctime)s %(levelname)s %(message)s`.
    - Registriert alle drei Handler am Python Root-Logger (`logging.getLogger()`).
@@ -239,6 +240,30 @@ Die Test-Suiten decken die sensiblen Transformations- und Sicherheitsheuristiken
 ### Sicherheits-Baselines der Testumgebung
 - **Test-Discovery-Scope (`pytest.ini`):** Über `testpaths = tests` wird Pytest angewiesen, Tests ausschließlich im Verzeichnis `tests/` zu suchen. Dadurch werden Diagnose- und Connectivity-Skripte im Root-Verzeichnis (wie `test_models_connectivity.py`) von der Testausführung ausgeschlossen.
 - **Test-Port-Isolation (`tests/_local_env.py`):** Als Fallback für `ACADEMICAI_TEST_BASE_URL` ist Port `11436` (`http://127.0.0.1:11436`) vorkonfiguriert. Dies verhindert versehentliche Netzwerkaufrufe gegen eine parallel laufende produktive Instanz auf Port `11435`, falls Umgebungsvariablen nicht explizit gesetzt sind.
+
+
+---
+
+## 10. opencode-Config-Sync (opencode V2) ([`academicai/opencode_config_sync.py`](../../academicai/opencode_config_sync.py))
+
+Hält die statischen `cost`-Felder der globalen opencode-Config mit dem lokalen Modellkatalog synchron (Ersatz der Plugin-Mechanik ab opencode 2.0; siehe [`../decisions/0002-opencode-v2-cost-sync.md`](../decisions/0002-opencode-v2-cost-sync.md)).
+
+### Lifespan-Startup-Schritt (`run_opencode_config_sync`)
+1. Nach `write_pid_file()` läuft im Lifespan [`academicai/app.py`](../../academicai/app.py) ein **best-effort** `run_opencode_config_sync()`.
+2. Der Lauf löst `_default_opencode_config_path()` auf (Env `ACADEMICAI_OPENCODE_CONFIG_FILE`, sonst home-relativ `~/.config/opencode/opencode.json`), lädt den `ModelCatalog` (`get_model_catalog`) und ruft `sync_opencode_config(path, catalog)` auf.
+3. Jede Exception wird zu einer strukturierten Warnung (`event: opencode_config_sync`) degradiert; der Proxy-Start wird nie blockiert.
+
+### Sync-Ablauf (`sync_opencode_config`)
+1. **Read & Parse:** Datei als reines JSON lesen; fehlende/unlesbare/unparsbare Datei oder fehlender Anbieter-Block → Warnung, kein Write.
+2. **Patch:** Für jede ID in `provider.academicai.models`, die im Katalogpreis-Mapping (`build_cost_patch`) vorkommt, `cost` setzen; unbekannte IDs unverändert.
+3. **Dead-Plugin-Entry-Removal:** Einträge, deren forward-slash-normalisierter Pfad auf eine Datei unter `integrations/opencode/` zeigt, aus `plugin` entfernen (leere Liste bleibt `[]`).
+4. **Idempotenz:** Nur bei tatsächlicher Byte-Änderung atomar schreiben (`tempfile` + `fsync` + `os.replace` mit Windows-Sharing-Retry).
+
+### CLI-Runbook (`python -m academicai.opencode_config_sync`)
+- **Aufruf:** `python -m academicai.opencode_config_sync --config <pfad>`.
+- **Exit-Codes:** `0` = Erfolg/No-op (genau eine JSON-Zeile auf stdout), `1` = Parse-/Schreibfehler (Meldung auf stderr, kein Traceback), `2` = Argumentfehler (argparse).
+- **Logging-Isolation:** Die CLI hängt Root-/Uvicorn-Handler ab und nutzt einen `NullHandler`, damit kein Logfile im cwd entsteht und stdout nur die JSON-Zeile enthält.
+- **Idempotenz-Prüfung:** Ein zweiter Lauf gegen dieselbe Datei liefert `changed: false` und schreibt nicht.
 
 
 
