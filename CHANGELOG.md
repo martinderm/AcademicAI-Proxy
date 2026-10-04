@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.9.0 - 2026-10-04
+
+### opencode v2 Cost Integration: Config-Sync statt Plugin
+- **Config-Sync (`academicai/opencode_config_sync.py`)**:
+  - Neues Modul hält die statischen `cost`-Felder der globalen opencode-Config
+    (`provider.academicai.models.<id>.cost`) aktuell — idempotent (Schreiben nur
+    bei Byte-Änderung) und atomar (`tempfile` + `fsync` + `os.replace` mit
+    Windows-Retry); entfernt den toten Plugin-Datei-Eintrag aus `plugin`.
+  - Lifespan-Startup-Sync (best-effort, blockiert nie) + CLI
+    `python -m academicai.opencode_config_sync --config <pfad>`
+    (Exit 0/1-Vertrag, stdout exakt eine JSON-Zeile, stderr ohne Traceback).
+  - Pfad-Auflösung: `ACADEMICAI_OPENCODE_CONFIG_FILE` > `XDG_CONFIG_HOME/opencode/opencode.json` > `~/.config/opencode/opencode.json`.
+- **Grund (verifiziert gegen opencode 2.0.22)**: v1-Plugin-Hooks werden nicht mehr
+  aufgerufen; `plugin`-Array-Einträge müssen Verzeichnisse sein. Statische
+  Config-Cost wirkt exakt inkl. `context_over_200k`-Tier (ab 200k Input).
+- **Wien-Lokalzeit-Reset**: `today`/`this_month`-Aggregationen in
+  `LocalCostStore` laufen auf Europe/Vienna-Lokalzeit (DST-korrekt, kein
+  tzdata-Dependency); Reset impliciter am 1., 00:00 Ortszeit; Zeitstempel bleiben UTC.
+- **Logging**: `SafeTimedRotatingFileHandler` mit `delay=True` — keine
+  Log-Dateien bei Import (standalone CLI ohne Streudateien).
+- **Tests**: +34 (Config-Sync 13, Lifecycle/CLI 7, TZ 8, Pfad 6).
+- **Docs**: ADR 0002 (neu), ADR 0001 (superseded für opencode ≥ 2.0), Guide- und
+  System-Map-Sync.
+
 ## 0.8.2 - 2026-09-13
 
 ### 🛡️ Structured Pricing Tiers & 128k Context Boundary Documentation

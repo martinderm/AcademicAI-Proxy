@@ -570,6 +570,6 @@ Das Modul [`academicai/opencode_config_sync.py`](../../academicai/opencode_confi
 - **Logging-Isolation:** `_isolate_cli_logging()` hängt geerbte Root-/Uvicorn-Handler ab und schließt sie, damit der CLI-Prozess keine `server.log`/`server.err.log` anlegt und stdout für die eine JSON-Zeile frei bleibt; ein `NullHandler` verhindert `lastResort`-Ausgaben.
 
 ### Pfadauflösung & Runtime-Kopplung
-- Die globale opencode-Config wird in [`academicai/app.py`](../../academicai/app.py) über `_default_opencode_config_path()` aufgelöst: Env-Override `ACADEMICAI_OPENCODE_CONFIG_FILE`, sonst home-relativ `~/.config/opencode/opencode.json` (keine absoluten Host-Pfade im Quellcode).
+- Die globale opencode-Config wird in [`academicai/app.py`](../../academicai/app.py) über `_default_opencode_config_path()` aufgelöst — Hierarchie: Env-Override `ACADEMICAI_OPENCODE_CONFIG_FILE` → `XDG_CONFIG_HOME/opencode/opencode.json` (nicht-leer) → home-relativ `~/.config/opencode/opencode.json` (keine absoluten Host-Pfade im Quellcode).
 - Der Start-Sync (`run_opencode_config_sync`) läuft best-effort im Lifespan; siehe [`processes.md`](processes.md) und [`effects.md`](effects.md).
 

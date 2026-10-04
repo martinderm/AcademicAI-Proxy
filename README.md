@@ -168,11 +168,12 @@ opencode berechnet Session-Kosten aus `model.cost × tokens`. Für den Custom-Pr
 - **opencode-Plugin** [`integrations/opencode/academicai-cost-plugin.js`](../integrations/opencode/academicai-cost-plugin.js) ruft diesen Endpoint beim Start auf und injiziert `cost` in die konfigurierten `academicai`-Modelle. Installation und Optionen: [`integrations/opencode/README.md`](../integrations/opencode/README.md).
 - **opencode 2.x nutzt statt des Plugins den Proxy-Config-Sync:** der Proxy schreibt beim Start die `cost`-Felder direkt in die globale opencode-Config (Begründung und Mechanik: [ADR 0002](docs/decisions/0002-opencode-v2-cost-sync.md)); das Plugin bleibt nur für 1.18.x-Bestandsinstallationen relevant.
 
-Grenzen (bewusst, siehe ADR [`docs/decisions/0001-opencode-cost-integration.md`](../docs/decisions/0001-opencode-cost-integration.md)):
+Grenzen (bewusst, siehe ADR [`docs/decisions/0001-opencode-cost-integration.md`](docs/decisions/0001-opencode-cost-integration.md) und [ADR 0002](docs/decisions/0002-opencode-v2-cost-sync.md)):
 
-- Werte sind **EUR**, opencode rendert `$` — bewusst 1:1 ohne Umrechnung.
+- Werte sind **EUR**, opencode rendert `$` - bewusst 1:1 ohne Umrechnung.
 - `per_request_cost` und Cache-Preise (`cache_read`/`cache_write`) sind im opencode-Schema nicht abbildbar; `$ Spent` kann dadurch geringfügig unterschätzen.
-- opencode 1.18.31 wendet `context_over_200k` bei der Session-Kostenrechnung nicht an (hermetisch verifiziert); Requests mit >200k Input laufen dort zu Baseline-Raten.
+- **Long-Context-Tarif:** opencode **2.0.22** wendet `context_over_200k` korrekt als Tier ab 200k Input-Tokens an (Kostenformel v2: `(nicht-gecachter Input × input + Cache-Read × cache_read + (Output + Reasoning) × output) / 1e6`); der Proxy meldet die Stufe ab 128k, die Client-Standard-`limit.context`-Konvention von 128k hält die Rechnung bei Baseline-Raten. opencode **1.18.31** ignoriert das Feld (historisch, hermetisch verifiziert).
+- **Monats-/Tagesaggregation** (`/internal/cost-status`): `today`/`this_month` laufen auf **Wien-Lokalzeit** (Reset implizit am 1. um 00:00 Ortszeit, DST-korrekt); Zeitstempel bleiben UTC.
 - Die Anzeige wirkt nur für **neue** Assistant-Messages; Alt-Sessions bleiben bei `0`.
 
 ### Lokale Aggregation & Status-Endpunkt (`/internal/cost-status`)
@@ -182,8 +183,8 @@ Der Endpunkt `GET /internal/cost-status` liefert:
 - `backend_cost_monitoring`: Status der AcademicAI-Kostenüberwachung (falls vorhanden).
 - `local_cost_tracking`:
   - `all_time`: Gesamtkosten, Token-Summen und Request-Count.
-  - `today`: Aggregation für den aktuellen Tag (UTC).
-  - `this_month`: Aggregation für den aktuellen Monat (UTC).
+  - `today`: Aggregation für den aktuellen **Wien-Lokaltag** (0:00–24:00 Ortszeit, DST-korrekt).
+  - `this_month`: Aggregation für den aktuellen **Wien-Lokalmonat** (impliziter Reset am 1., 00:00 Ortszeit).
   - `by_model`: Aufschlüsselung pro Modell-ID.
   - `by_client`: Aufschlüsselung nach anonymisiertem Client-Hash (`client_<sha256[:8]>`).
   - `model_catalog`: Status des Modellkatalogs (`models_cached`, `last_refreshed_at`, `is_stale`, `ttl_seconds`, `catalog_file`).
@@ -201,6 +202,7 @@ In der `.env` konfigurierbar:
 | `ACADEMICAI_MODEL_CATALOG_TTL_SECONDS` | int | `86400` | Gültigkeitsdauer des Modellkatalogs in Sekunden (24 Stunden) |
 | `ACADEMICAI_LOCAL_COST_CACHE_FILE` | str | `data/local_cost_cache.json` | Pfad zur lokalen Aggregationsdatei |
 | `ACADEMICAI_LOCAL_COST_HISTORY_LIMIT` | int | `500` | Maximale Einträge im Ringpuffer der Request-Historie |
+| `ACADEMICAI_OPENCODE_CONFIG_FILE` | str | *(leer)* | Opencode-Config-Pfad-Override für den v2 Config-Sync (Hierarchie: Override > `XDG_CONFIG_HOME/opencode/opencode.json` > `~/.config/opencode/opencode.json`); Details: [ADR 0002](docs/decisions/0002-opencode-v2-cost-sync.md) |
 
 
 
@@ -579,6 +581,7 @@ academicai-proxy/
     humanization.py      # Target channel detection & 2nd-pass rewriting
     local_cost_tracker.py # LocalCostStore, aggregations & ring-buffer history
     logging_config.py    # Rotating file handlers & uvicorn wiring
+    opencode_config_sync.py # Proxy-driven opencode config sync (v2 cost fields)
     opencode_costs.py    # opencode-compatible per-1M cost map projection
     provider.py          # HTTP transport to AcademicAI backend
     request_guards.py    # Inbound payload validation & rate limiting
@@ -595,12 +598,12 @@ academicai-proxy/
     system-map/          # ICM-aligned agent architecture map
     tenant-template/     # Environment templates
   integrations/
-    opencode/            # opencode cost plugin & install docs
+    opencode/            # opencode cost plugin (1.18.x) & install docs
   server.py              # Slim CLI runner & compatibility layer
   start_server.ps1       # Controlled service startup
   stop_server.ps1        # Controlled service shutdown
   run_local_tests.ps1    # Offline and E2E test runner
-  tests/                 # Comprehensive offline test suite (240+ tests)
+  tests/                 # Comprehensive offline test suite (270+ tests)
   requirements.txt
   README.md
 ```

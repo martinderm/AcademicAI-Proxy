@@ -251,7 +251,7 @@ Hält die statischen `cost`-Felder der globalen opencode-Config mit dem lokalen 
 
 ### Lifespan-Startup-Schritt (`run_opencode_config_sync`)
 1. Nach `write_pid_file()` läuft im Lifespan [`academicai/app.py`](../../academicai/app.py) ein **best-effort** `run_opencode_config_sync()`.
-2. Der Lauf löst `_default_opencode_config_path()` auf (Env `ACADEMICAI_OPENCODE_CONFIG_FILE`, sonst home-relativ `~/.config/opencode/opencode.json`), lädt den `ModelCatalog` (`get_model_catalog`) und ruft `sync_opencode_config(path, catalog)` auf.
+2. Der Lauf löst `_default_opencode_config_path()` auf (Hierarchie: Env `ACADEMICAI_OPENCODE_CONFIG_FILE` → `XDG_CONFIG_HOME/opencode/opencode.json` → home-relativ `~/.config/opencode/opencode.json`), lädt den `ModelCatalog` (`get_model_catalog`) und ruft `sync_opencode_config(path, catalog)` auf.
 3. Jede Exception wird zu einer strukturierten Warnung (`event: opencode_config_sync`) degradiert; der Proxy-Start wird nie blockiert.
 
 ### Sync-Ablauf (`sync_opencode_config`)
