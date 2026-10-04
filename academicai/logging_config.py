@@ -137,6 +137,7 @@ def configure_logging(
         interval=1,
         backupCount=30,
         encoding="utf-8",
+        delay=True,
     )
     info_h.setLevel(level)
     info_h.setFormatter(log_formatter)
@@ -147,6 +148,7 @@ def configure_logging(
         interval=1,
         backupCount=30,
         encoding="utf-8",
+        delay=True,
     )
     error_h.setLevel(logging.ERROR)
     error_h.setFormatter(log_formatter)

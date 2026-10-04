@@ -49,6 +49,7 @@ from academicai.cost_calculation import (
     RequestCost,
 )
 from academicai.opencode_costs import build_opencode_cost_map
+from academicai.opencode_config_sync import sync_opencode_config
 from academicai.local_cost_tracker import (
     get_local_cost_store,
     LocalCostStore,
@@ -110,6 +111,56 @@ _run_humanization_pass = run_humanization_pass
 _calculate_request_cost = calculate_request_cost
 _get_model_catalog = get_model_catalog
 _get_local_cost_store = get_local_cost_store
+_sync_opencode_config = sync_opencode_config
+
+# Best-effort opencode config sync: the proxy keeps the global opencode config's
+# ``provider.academicai.models.<id>.cost`` fields aligned with the local model
+# catalog. The target path can be overridden via the environment (used by tests
+# and non-standard installs); otherwise the documented global opencode config
+# location is used. No absolute host path is baked into the source.
+_OPENCODE_CONFIG_ENV_VAR = "ACADEMICAI_OPENCODE_CONFIG_FILE"
+_OPENCODE_CONFIG_RELATIVE_PARTS = (".config", "opencode", "opencode.json")
+
+
+def _default_opencode_config_path() -> Path:
+    """Resolve the global opencode config path (env override, else default)."""
+    override = (os.environ.get(_OPENCODE_CONFIG_ENV_VAR) or "").strip()
+    if override:
+        return Path(override)
+    return Path.home().joinpath(*_OPENCODE_CONFIG_RELATIVE_PARTS)
+
+
+def run_opencode_config_sync() -> None:
+    """
+    Run the opencode config sync once, degrading every failure to a warning.
+
+    Startup must never be blocked by a missing or broken opencode config, so any
+    unexpected exception is logged as a structured warning and swallowed here.
+    The catalog and the sync callable are resolved through ``_get_setting`` so
+    existing monkeypatch conventions keep working.
+    """
+    try:
+        catalog_fn = (
+            _get_setting("_get_model_catalog")
+            or _get_setting("get_model_catalog", get_model_catalog)
+        )
+        sync_fn = (
+            _get_setting("_sync_opencode_config")
+            or _get_setting("sync_opencode_config", sync_opencode_config)
+        )
+        sync_fn(_default_opencode_config_path(), catalog_fn())
+    except Exception as exc:
+        log.warning(
+            "opencode config sync failed at startup",
+            extra={
+                "event": "opencode_config_sync",
+                "reason": "unexpected_error",
+                "error": str(exc),
+            },
+        )
+
+
+_run_opencode_config_sync = run_opencode_config_sync
 
 _INITIAL_DEFAULTS: dict[str, Any] = {
     "validate_config": validate_config,
@@ -132,6 +183,10 @@ _INITIAL_DEFAULTS: dict[str, Any] = {
     "build_opencode_cost_map": build_opencode_cost_map,
     "get_local_cost_store": get_local_cost_store,
     "_get_local_cost_store": get_local_cost_store,
+    "sync_opencode_config": sync_opencode_config,
+    "_sync_opencode_config": sync_opencode_config,
+    "run_opencode_config_sync": run_opencode_config_sync,
+    "_run_opencode_config_sync": run_opencode_config_sync,
     "validate_request_json_size": validate_request_json_size,
     "validate_chat_request_body": validate_chat_request_body,
     "_validate_chat_request_body": validate_chat_request_body,
@@ -256,6 +311,26 @@ async def lifespan(application: FastAPI):
         write_pid = _get_setting("write_pid_file", write_pid_file)
     if callable(write_pid):
         write_pid()
+
+    # Best-effort config sync: never let a broken opencode config block startup.
+    sync_runner = None
+    s_sync = _get_setting("_run_opencode_config_sync")
+    if s_sync != _INITIAL_DEFAULTS.get("_run_opencode_config_sync"):
+        sync_runner = s_sync
+    else:
+        sync_runner = _get_setting("run_opencode_config_sync", run_opencode_config_sync)
+    if callable(sync_runner):
+        try:
+            sync_runner()
+        except Exception as exc:
+            log.warning(
+                "opencode config sync hook failed",
+                extra={
+                    "event": "opencode_config_sync",
+                    "reason": "unexpected_error",
+                    "error": str(exc),
+                },
+            )
 
     try:
         yield
