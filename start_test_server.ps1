@@ -6,15 +6,14 @@
 #   PID-Datei             .test-runtime/server-<port>.pid
 #
 # Die Live-PID-Datei server.pid im Repo-Wurzelverzeichnis wird nie gelesen oder
-# geschrieben. Ein explizit gesetzter ACADEMICAI_PROXY_API_KEY aus der Umgebung
-# gewinnt gegen den Wert aus .env.localtest; alle uebrigen Schluessel behalten
-# das bisherige Verhalten (Datei ueberschreibt geerbte Umgebung).
+# geschrieben. Der Proxy-Schluessel der Testinstanz ist immer der Testwert:
+# ACADEMICAI_TEST_PROXY_API_KEY, sonst der Wert aus .env.localtest. Ein im
+# Prozess-Env geerbter Produktionsschluessel ACADEMICAI_PROXY_API_KEY gewinnt
+# dadurch nie. Ist kein Testschluessel aufloesbar, bleibt der geerbte Wert
+# unveraendert; der Server validiert dann fail-closed.
 
 function Import-EnvFile {
-    param(
-        [string]$Path,
-        [string[]]$PreserveExisting = @()
-    )
+    param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) {
         return
     }
@@ -25,14 +24,39 @@ function Import-EnvFile {
         }
         $parts = $_ -split '=', 2
         if ($parts.Count -eq 2) {
-            $key = $parts[0].Trim()
-            $value = $parts[1].Trim()
-            if ($PreserveExisting -contains $key -and [System.Environment]::GetEnvironmentVariable($key, 'Process')) {
-                return
-            }
-            [System.Environment]::SetEnvironmentVariable($key, $value, 'Process')
+            [System.Environment]::SetEnvironmentVariable($parts[0].Trim(), $parts[1].Trim(), 'Process')
         }
     }
+}
+
+function Get-EnvFileValue {
+    <#
+    Liest einen einzelnen Wert aus einer Env-Datei, ohne den Prozess-Env zu
+    veraendern. Kommentar- und Leerzeilen werden uebersprungen; die letzte
+    Zuweisung eines Schluessels gewinnt. Ein leerer Wert gilt als nicht gesetzt.
+    #>
+    param(
+        [string]$Path,
+        [string]$Key
+    )
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return $null
+    }
+
+    $value = $null
+    foreach ($line in (Get-Content -LiteralPath $Path)) {
+        if ($line -match '^\s*#' -or $line -match '^\s*$') {
+            continue
+        }
+        $parts = $line -split '=', 2
+        if ($parts.Count -eq 2 -and $parts[0].Trim() -eq $Key) {
+            $value = $parts[1].Trim()
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        return $null
+    }
+    return $value
 }
 
 function Import-BackendCredsFromEnvFile {
@@ -72,7 +96,18 @@ if (-not (Test-Path -LiteralPath $envFile)) {
     exit 1
 }
 
-Import-EnvFile -Path $envFile -PreserveExisting @("ACADEMICAI_PROXY_API_KEY")
+Import-EnvFile -Path $envFile
+
+# Schluessel der Testinstanz: ACADEMICAI_TEST_PROXY_API_KEY gewinnt, sonst der
+# Wert aus .env.localtest. Der Schluessel wird unbedingt auf diesen Testwert
+# gesetzt, damit ein geerbter Produktionsschluessel nicht gewinnt.
+$testProxyKey = $env:ACADEMICAI_TEST_PROXY_API_KEY
+if (-not $testProxyKey) {
+    $testProxyKey = Get-EnvFileValue -Path $envFile -Key "ACADEMICAI_PROXY_API_KEY"
+}
+if ($testProxyKey) {
+    $env:ACADEMICAI_PROXY_API_KEY = $testProxyKey
+}
 
 $backendMissing = (-not $env:ACADEMICAI_BASE_URL) -or (-not $env:ACADEMICAI_CLIENT_ID) -or (-not $env:ACADEMICAI_CLIENT_SECRET)
 if ($backendMissing) {

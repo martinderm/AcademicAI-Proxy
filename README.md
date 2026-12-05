@@ -294,8 +294,10 @@ Offline mode:
 E2E mode:
 
 - requires `ACADEMICAI_BASE_URL`, `ACADEMICAI_CLIENT_ID`, and `ACADEMICAI_CLIENT_SECRET` in `.env.localtest`
-- uses `ACADEMICAI_TEST_PROXY_API_KEY` from `.env.localtest` for the local proxy side
+- uses `ACADEMICAI_TEST_PROXY_API_KEY` from `.env.localtest` for the local proxy side; the started test instance is pinned to that test key, so a production `ACADEMICAI_PROXY_API_KEY` in the process environment cannot leak into the test instance
 - validates `ACADEMICAI_TEST_BASE_URL` before a run: a pre-set value (process environment or `.env.localtest`) that names another port than the resolved `ACADEMICAI_TEST_PORT`, the live port `11435`, or is unparsable aborts with exit 1; otherwise the runner pins the base URL unconditionally to `http://127.0.0.1:<port>` of the instance it starts
+
+Instance-bound isolation tests (`tests/test_server_isolation.py`) start real servers on free foreign ports and therefore need a writable repo root. In a lane they run fully; in the primary checkout while the live service owns `server.pid`, they skip with a clear message instead of failing.
 
 Quick start for local testing:
 
