@@ -9,7 +9,9 @@
 # dieses Repositorys gehoert UND den Listener auf dem Instanz-Port besitzt. Eine
 # unaufloesbare Kommandozeile, eine fremde Instanz oder eine stale PID-Datei wird ersetzt
 # und blockiert den Start nie. Ohne echten Listener auf dem Port meldet der Start einen
-# Fehler und schreibt keine PID-Datei.
+# Fehler und beendet den gesamten Startversuch samt Kindprozessen; die von der Lifespan
+# bereits geschriebene PID-Datei bleibt als stale zurueck und wird beim naechsten Start
+# ersetzt.
 
 $repoRoot = $PSScriptRoot
 $serverScript = Join-Path $repoRoot "server.py"
@@ -94,6 +96,83 @@ function Test-IsInstanceServerProcess {
     }
     return $true
 }
+
+function Get-DescendantProcessIds {
+    <#
+    Liefert alle Nachfahren-PIDs eines Prozesses (rekursiv ueber ParentProcessId).
+    Wird beim Abbau eines Startversuchs genutzt, damit ein python-Kind auch dann
+    beendet wird, wenn taskkill /T den Baum nicht mehr vollstaendig kennt.
+    #>
+    param([int]$RootProcessId)
+    $descendants = @()
+    if (-not $RootProcessId -or $RootProcessId -le 0) {
+        return $descendants
+    }
+    $pending = @($RootProcessId)
+    while ($pending.Count -gt 0) {
+        $current = $pending[0]
+        if ($pending.Count -gt 1) {
+            $pending = $pending[1..($pending.Count - 1)]
+        }
+        else {
+            $pending = @()
+        }
+        $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $current" -ErrorAction SilentlyContinue
+        foreach ($child in $children) {
+            $childPid = [int]$child.ProcessId
+            if ($childPid -le 0 -or $descendants -contains $childPid) {
+                continue
+            }
+            $descendants += $childPid
+            $pending += $childPid
+        }
+    }
+    return $descendants
+}
+
+function Stop-StartAttemptProcessTree {
+    <#
+    Beendet den gesamten Prozessbaum eines fehlgeschlagenen Startversuchs.
+    Der WMI-Start legt einen powershell-Wrapper an, der python startet; ein
+    Stop-Process auf nur den Wrapper liesse das python-Kind weiterlaufen und
+    spaeter den Port binden. taskkill /T beendet Wrapper und Kinder; ein bereits
+    aufgeloester Listen-Owner-PID (python-Kind) wird zusaetzlich direkt beendet.
+    #>
+    param(
+        [int]$RootProcessId,
+        [int[]]$ChildProcessId = @()
+    )
+    $taskkill = Join-Path $env:SystemRoot "System32\taskkill.exe"
+    $hasTaskkill = Test-Path -LiteralPath $taskkill
+    $targets = @()
+    if ($RootProcessId -and $RootProcessId -gt 0) {
+        $targets += [int]$RootProcessId
+    }
+    foreach ($childPid in $ChildProcessId) {
+        if (-not $childPid -or $childPid -le 0) {
+            continue
+        }
+        if ($targets -contains [int]$childPid) {
+            continue
+        }
+        $targets += [int]$childPid
+    }
+    foreach ($target in $targets) {
+        if ($hasTaskkill) {
+            # Start-Process -Wait statt einer Pipeline: der Aufruf kehrt erst
+            # zurueck, wenn taskkill fertig ist. /T erfasst den ganzen Baum.
+            try {
+                Start-Process -FilePath $taskkill -ArgumentList @('/PID', "$target", '/T', '/F') -NoNewWindow -Wait -ErrorAction Stop | Out-Null
+            }
+            catch {
+                # taskkill nicht startbar; der Fallback unten greift.
+            }
+        }
+        # Fallback, falls taskkill fehlt oder den Prozess bereits nicht mehr kennt.
+        Stop-Process -Id $target -Force -ErrorAction SilentlyContinue
+    }
+}
+
 
 $port = 11435
 if ($env:ACADEMICAI_PROXY_PORT) {
@@ -201,9 +280,10 @@ $result = $process.Create($cmd, $repoRoot, $startupInfo)
 
 if ($result.ReturnValue -eq 0) {
     # Wait up to 15 seconds for the port to be served by a server.py of this
-    # repository, then record that process. The PID file only ever names a
-    # verified instance listener; without one the start fails closed and no PID
-    # file is written.
+    # repository, then record that process. This script only writes its own PID
+    # file after that proof; without a listener the start fails closed. The
+    # instance lifespan writes its PID file before the socket bind, so a failed
+    # start can leave a stale file behind (see docs/system-map/effects.md).
     $realPid = $null
     for ($i = 0; $i -lt 30; $i++) {
         Start-Sleep -Milliseconds 500
@@ -223,12 +303,16 @@ if ($result.ReturnValue -eq 0) {
         }
         # Port belegt, aber nicht von unserer Instanz: nicht als Erfolg werten.
         Write-Host "Port $port wird von PID $($owners -join ', ') belegt, die kein server.py dieses Repositorys ist. Start abgebrochen."
-        Stop-Process -Id $result.ProcessId -Force -ErrorAction SilentlyContinue
+        $attemptTree = Get-DescendantProcessIds -RootProcessId $result.ProcessId
+        Stop-StartAttemptProcessTree -RootProcessId $result.ProcessId -ChildProcessId $attemptTree
         exit 1
     }
     if (-not $realPid) {
-        Write-Host "AcademicAI Proxy konnte Port $port nicht binden: kein server.py-Prozess dieses Repositorys besitzt den Listener. Es wird keine PID-Datei geschrieben."
-        Stop-Process -Id $result.ProcessId -Force -ErrorAction SilentlyContinue
+        Write-Host "AcademicAI Proxy konnte Port $port nicht binden: kein server.py-Prozess dieses Repositorys besitzt den Listener. Der Startversuch wird samt Kindprozessen beendet."
+        # Wichtig: die Lifespan schreibt die PID-Datei vor dem Bind; ein spaeter
+        # bindendes python-Kind wuerde eine Datei ohne Listener hinterlassen.
+        $attemptTree = Get-DescendantProcessIds -RootProcessId $result.ProcessId
+        Stop-StartAttemptProcessTree -RootProcessId $result.ProcessId -ChildProcessId $attemptTree
         exit 1
     }
     $realPid | Out-File -LiteralPath $pidFile -Encoding UTF8

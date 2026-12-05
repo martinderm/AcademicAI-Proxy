@@ -483,3 +483,125 @@ def test_conftest_sets_explicit_test_proxy_key() -> None:
         f"tests/conftest.py sets a {len(key.strip())}-character ACADEMICAI_PROXY_API_KEY; "
         "the configured key must satisfy the >=16 character validation contract."
     )
+
+
+# ---------------------------------------------------------------------------
+# ISO-FINAL MAJOR 2 - the e2e base URL must follow the resolved test port
+# ---------------------------------------------------------------------------
+
+_BASE_URL_ASSIGNMENT = re.compile(
+    r"(?i)\$env:ACADEMICAI_TEST_BASE_URL\s*=\s*\"(?P<url>[^\"]*)\""
+)
+_TEST_PORT_REFERENCE = re.compile(r"\$\{?testPort\}?")
+
+
+def _enclosing_if_conditions(lines: list[str], index: int) -> list[str]:
+    """Return the ``if`` conditions whose brace block contains ``lines[index]``."""
+    conditions: list[str] = []
+    for start, line in enumerate(lines):
+        if start >= index:
+            break
+        if not re.match(r"(?i)^\s*if\s*\(", line):
+            continue
+        block = _brace_block(lines, start)
+        if start + len(block) > index:
+            conditions.append(line)
+    return conditions
+
+
+def test_e2e_runner_pins_base_url_to_resolved_test_port() -> None:
+    """The e2e branch must *always* advertise the port it actually starts on.
+
+    ``Import-EnvFile`` runs before the port resolution, so a ``.env.localtest``
+    value (or a pre-set process variable) can carry a base URL that names a
+    different port than ``ACADEMICAI_TEST_PORT``. The runner must therefore
+    overwrite ``ACADEMICAI_TEST_BASE_URL`` unconditionally after the port is
+    resolved, and reject a pre-set base that names another port.
+    """
+    lines = _executable_lines(_read(OFFLINE_RUNNER))
+    assert lines, "run_local_tests.ps1 contains no executable lines"
+
+    assignments = [
+        (index, match)
+        for index, line in enumerate(lines)
+        for match in [_BASE_URL_ASSIGNMENT.search(line)]
+        if match is not None
+    ]
+    assert len(assignments) == 1, (
+        "run_local_tests.ps1 must assign $env:ACADEMICAI_TEST_BASE_URL exactly once "
+        f"(found {len(assignments)}); several assignments make the effective base "
+        "ambiguous."
+    )
+
+    assignment_index, assignment = assignments[0]
+    url = assignment.group("url")
+
+    # The guard is the defect: with `if (-not $env:ACADEMICAI_TEST_BASE_URL)` the
+    # value imported from .env.localtest survives and can name a foreign port.
+    guards = [
+        condition
+        for condition in _enclosing_if_conditions(lines, assignment_index)
+        if "ACADEMICAI_TEST_BASE_URL" in condition
+    ]
+    assert not guards, (
+        "run_local_tests.ps1 assigns $env:ACADEMICAI_TEST_BASE_URL inside a conditional "
+        f"that inspects the existing value ({guards[0].strip()!r}); the base URL must be "
+        "set unconditionally from the resolved test port, otherwise an imported base "
+        "keeps pointing at a different port than the started instance."
+    )
+
+    assert url.lower().startswith("http://127.0.0.1:"), (
+        f"the e2e base URL {url!r} is not a loopback URL with an explicit port."
+    )
+    assert _TEST_PORT_REFERENCE.search(url), (
+        f"the e2e base URL {url!r} is not derived from the resolved $testPort; a hardcoded "
+        "port can disagree with ACADEMICAI_TEST_PORT."
+    )
+
+    # The assignment must come after the port resolution and after the env import.
+    port_default = next(
+        (index for index, line in enumerate(lines) if re.search(r"\$testPort\s*=\s*11436\b", line)),
+        None,
+    )
+    assert port_default is not None, "run_local_tests.ps1 no longer defaults $testPort to 11436"
+    port_override = next(
+        (index for index, line in enumerate(lines) if re.search(r"\$testPort\s*=\s*\$parsedPort\b", line)),
+        None,
+    )
+    assert port_override is not None, (
+        "run_local_tests.ps1 no longer resolves $testPort from ACADEMICAI_TEST_PORT"
+    )
+    env_import = next(
+        (index for index, line in enumerate(lines) if re.search(r"(?i)Import-EnvFile\s+-Path", line)),
+        None,
+    )
+    assert env_import is not None, "run_local_tests.ps1 no longer imports .env.localtest in e2e mode"
+    assert env_import < assignment_index, (
+        "the base URL is assigned before .env.localtest is imported; the import could "
+        "overwrite the port-bound value again."
+    )
+    assert port_default < assignment_index and port_override < assignment_index, (
+        "the base URL is assigned before the test port is resolved; it cannot follow "
+        "$testPort."
+    )
+
+    # A pre-set base naming another port must be rejected, not silently overridden.
+    conflict_lines = [
+        (index, line)
+        for index, line in enumerate(lines)
+        if "ACADEMICAI_TEST_BASE_URL" in line and re.search(r"(?i)\[Console\]::Error|Write-Error", line)
+    ]
+    assert conflict_lines, (
+        "run_local_tests.ps1 does not reject a pre-set ACADEMICAI_TEST_BASE_URL that names "
+        "a different port; it would silently retarget the suite."
+    )
+    conflict_index, conflict_line = conflict_lines[0]
+    assert conflict_index < assignment_index, (
+        "the conflicting-base check runs after the unconditional assignment, so it can "
+        "never see the pre-set value."
+    )
+    assert "abgebrochen" in conflict_line.lower(), (
+        f"the conflicting-base message {conflict_line.strip()!r} does not state that the e2e "
+        "run was aborted."
+    )
+

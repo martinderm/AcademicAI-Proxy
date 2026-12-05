@@ -95,10 +95,32 @@ if ($Mode -in @('e2e', 'all')) {
         $testPort = $parsedPort
     }
 
-    # Damit tests/_local_env.BASE und die gestartete Instanz denselben Port nutzen.
-    if (-not $env:ACADEMICAI_TEST_BASE_URL) {
-        $env:ACADEMICAI_TEST_BASE_URL = "http://127.0.0.1:$testPort"
+    # Ein bereits gesetzter Basispfad darf die Testsuite nicht auf einen anderen Port
+    # umlenken als die Instanz, die dieser Lauf selbst startet: eine abweichende
+    # Vorbelegung bricht ab (fail-closed), statt still umgebogen zu werden. Der Wert
+    # stammt aus dem Prozess-Env oder aus .env.localtest; der Live-Port 11435 und ein
+    # nicht parsebarer Wert sind immer ein Widerspruch.
+    $existingBase = $env:ACADEMICAI_TEST_BASE_URL
+    $existingBasePort = -1
+    $existingBaseValid = $false
+    $existingBaseUri = $null
+    if ($existingBase -and [System.Uri]::TryCreate($existingBase, [System.UriKind]::Absolute, [ref]$existingBaseUri)) {
+        $existingBaseValid = $true
+        $existingBasePort = $existingBaseUri.Port
     }
+    $baseConflict = $false
+    if ($existingBase -and (-not $existingBaseValid -or $existingBasePort -eq 11435 -or $existingBasePort -ne $testPort)) {
+        $baseConflict = $true
+    }
+    if ($baseConflict) {
+        [Console]::Error.WriteLine("ACADEMICAI_TEST_BASE_URL=$existingBase widerspricht ACADEMICAI_TEST_PORT=$testPort (erwartet: http://127.0.0.1:$testPort; Port 11435 ist als Live-Port gesperrt). E2E-Lauf abgebrochen.")
+        exit 1
+    }
+
+    # Die Testbasis folgt immer dem aufgeloesten Instanz-Port: der Wert wird
+    # unbedingt ueberschrieben, damit tests/_local_env.BASE und die gestartete
+    # Instanz garantiert denselben Port nutzen.
+    $env:ACADEMICAI_TEST_BASE_URL = "http://127.0.0.1:$testPort"
 
     $env:ACADEMICAI_TEST_PORT = "$testPort"
     & "$PSScriptRoot\start_test_server.ps1"
