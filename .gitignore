@@ -11,6 +11,7 @@ __pycache__/
 
 # Runtime/debug artifacts
 server.pid
+.test-runtime/
 server.log*
 server.err.log*
 console.log*

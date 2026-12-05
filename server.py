@@ -239,7 +239,16 @@ def _on_shutdown() -> None:
 
 
 if __name__ == "__main__":
-    validate_config()
+    try:
+        validate_config()
+    except RuntimeError as exc:
+        sys.stderr.write(
+            f"AcademicAI Proxy startet nicht: {exc} "
+            "Setze ACADEMICAI_PROXY_API_KEY (mindestens 16 Zeichen, kein Platzhalter).\n"
+        )
+        sys.stderr.flush()
+        sys.exit(1)
+
     startup_banner = r"""
     _                _                 _      _      ___ 
    /_\  __ __ _  __| |___ _ __  _  _ _| |_ __(_)  _|_  |

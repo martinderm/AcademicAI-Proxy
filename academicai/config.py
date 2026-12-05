@@ -102,7 +102,9 @@ def _parse_list(val: Any, default: list[str]) -> list[str]:
 class Settings:
     # Network & Auth
     PORT: int = 11435
-    API_KEY: str = "test-proxy-key-123456"
+    # No implicit default: the proxy key must be configured explicitly and is
+    # validated at start-up via validate_config() (fail-closed).
+    API_KEY: str = ""
     BASE_URL: str = "https://academic-ai.boku.ac.at/api/v1"
     CLIENT_ID: str = ""
     CLIENT_SECRET: str = ""
@@ -180,7 +182,7 @@ class Settings:
 
         return cls(
             PORT=_parse_int(e.get("ACADEMICAI_PROXY_PORT"), 11435, min_val=1),
-            API_KEY=str(e.get("ACADEMICAI_PROXY_API_KEY", "test-proxy-key-123456")).strip(),
+            API_KEY=str(e.get("ACADEMICAI_PROXY_API_KEY", "")).strip(),
             BASE_URL=str(e.get("ACADEMICAI_BASE_URL", "https://academic-ai.boku.ac.at/api/v1")).rstrip("/"),
             CLIENT_ID=str(e.get("ACADEMICAI_CLIENT_ID", "")).strip(),
             CLIENT_SECRET=str(e.get("ACADEMICAI_CLIENT_SECRET", "")).strip(),
