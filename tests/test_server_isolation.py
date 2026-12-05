@@ -2078,3 +2078,196 @@ def test_lane_pid_file_verdict_is_foreign_for_a_repository_server_py_without_the
             )
 
 
+def test_lane_pid_file_verdict_is_live_for_the_process_owning_the_listener(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SUI-FINAL-fix-002: the positive arm must resolve the listener owner, not argv.
+
+    A real python child binds the (monkeypatched) live port and carries
+    ``<LANE_ROOT>/server.py`` in its command line, so both halves of the verdict
+    are genuine: the repository path and the listen-socket ownership. The PID
+    written to the pid file is the socket owner reported by
+    ``Get-NetTCPConnection``; ``Popen.pid`` is only the venv launcher and owns no
+    socket. Dropping ``pid=`` from ``ProcessIdentity`` or passing
+    ``listener_pids=None`` makes the same input classify as ``foreign``, which
+    would stop every legitimate live instance from skipping the isolation tests.
+    """
+    port = _free_port()
+    server_py = str(LANE_ROOT / "server.py")
+    listener_code = (
+        "import socket,time;"
+        f"s=socket.socket();s.bind(('127.0.0.1',{port}));s.listen(5);time.sleep(300)"
+    )
+    child = subprocess.Popen(
+        [str(PYTHON), "-c", listener_code, server_py],
+        cwd=str(tmp_path),
+        env=_clean_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    pid_file = tmp_path / "server.pid"
+    owner_pids: set[int] = set()
+    try:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline and not _port_open(port):
+            assert child.poll() is None, f"the live-port listener exited early (rc={child.returncode})"
+            time.sleep(0.1)
+        assert _port_open(port), f"the live-port listener never bound port {port}"
+
+        # ``.venv/Scripts/python.exe`` is a launcher shim: the PID that owns the
+        # socket is the child interpreter, never ``child.pid``.
+        owner_pids = _owning_pids(port)
+        assert owner_pids, f"could not determine the owner of the listener on port {port}"
+        owner_pid = sorted(owner_pids)[0]
+
+        identity = _process_identity(owner_pid)
+        assert identity is not None, (
+            f"precondition: the listener owner PID {owner_pid} is not resolvable, so the "
+            "seam could not compare its command line"
+        )
+        name, command_line = identity
+        assert name.lower().startswith("py"), (
+            f"precondition: the listener owner PID {owner_pid} runs as {name!r}, so the "
+            "classifier would reject it before the path check"
+        )
+        assert server_py in command_line, (
+            f"precondition: the listener owner PID {owner_pid} does not carry {server_py} "
+            f"in its command line: {command_line!r}"
+        )
+
+        _write_pid_file(pid_file, owner_pid)
+        monkeypatch.setattr(MODULE, "LANE_PID_FILE", pid_file)
+        monkeypatch.setattr(MODULE, "LIVE_PORT", port)
+
+        assert _lane_pid_file_verdict() == "live", (
+            f"PID {owner_pid} carries {server_py} in its command line and owns the listen "
+            f"socket on port {port}, but the seam did not classify it as a live instance; "
+            "the isolation tests would fail in the primary checkout instead of skipping"
+        )
+    finally:
+        if child.poll() is None:
+            subprocess.run(
+                ["taskkill", "/PID", str(child.pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+        _kill_pids([child], owner_pids - {child.pid})
+
+
+# ---------------------------------------------------------------------------
+# SUI-FINAL-fix-002 F2: the docs must not over-claim what "live" means
+# ---------------------------------------------------------------------------
+
+
+def _isolation_claim_line(path: Path, anchor: str) -> str:
+    """Return the doc line that states the isolation precondition, or ``""``."""
+    for line in _doc(path).splitlines():
+        if anchor in line and ("server.pid" in line or "server.pid`" in line):
+            return line
+    return ""
+
+
+@pytest.mark.parametrize(
+    ("path", "anchor"),
+    (
+        (EFFECTS_DOC, "Isolationstests"),
+        (PROCESSES_DOC, "Isolationstests"),
+        (README_DOC, "isolation tests"),
+    ),
+    ids=("effects.md", "processes.md", "README.md"),
+)
+def test_isolation_docs_require_listener_ownership_for_live(path: Path, anchor: str) -> None:
+    """A repo ``server.py`` without the socket must be foreign, never skip-worthy."""
+    line = _isolation_claim_line(path, anchor)
+    assert line, f"{path.name} has no isolation precondition line mentioning server.pid"
+    lowered = line.lower()
+
+    assert "11435" in line, (
+        f"{path.name} does not name the live port 11435 in its isolation precondition: {line!r}"
+    )
+    ownership = (
+        "listen-socket" in lowered
+        or "listen socket" in lowered
+        or "owns the listen" in lowered
+        or "besitzt den listen" in lowered
+        or "besitzt den listen-socket" in lowered
+    )
+    assert ownership, (
+        f"{path.name} does not state that the PID must own the listen socket on 11435: {line!r}"
+    )
+    foreign = "fremd" in lowered or "foreign" in lowered
+    assert foreign, (
+        f"{path.name} does not state that a server.py without the socket is foreign: {line!r}"
+    )
+    hard = "harter fehler" in lowered or "hard failure" in lowered or "hard error" in lowered
+    assert hard, (
+        f"{path.name} does not state that the foreign case stays a hard failure: {line!r}"
+    )
+    assert "skip" in lowered, (
+        f"{path.name} no longer says that only the live case skips the isolation tests: {line!r}"
+    )
+
+
+def test_readme_scopes_the_process_test_key_rule_to_start_test_server() -> None:
+    """README: the preserving import belongs to start_test_server.ps1, not the runner."""
+    text = _doc(README_DOC)
+
+    direct = [
+        line
+        for line in text.splitlines()
+        if "start_test_server.ps1" in line and "PreserveExisting" in line
+    ]
+    assert direct, "README no longer documents the preserving import of start_test_server.ps1"
+    assert any(re.search(r"(?i)\bdirect", line) for line in direct), (
+        "README presents the preserving key/port rule without scoping it to direct "
+        f"start_test_server.ps1 calls: {direct!r}"
+    )
+
+    runner = [
+        line
+        for line in text.splitlines()
+        if "run_local_tests.ps1" in line and ".env.localtest" in line
+    ]
+    assert runner, "README does not mention run_local_tests.ps1 and .env.localtest together"
+    non_preserving = [
+        line
+        for line in runner
+        if re.search(r"(?i)non-preserving|own, non-preserving|nicht erhaltend", line)
+    ]
+    assert non_preserving, (
+        "README does not state that run_local_tests.ps1 has its own non-preserving "
+        f"Import-EnvFile, so .env.localtest wins there: {runner!r}"
+    )
+    assert any(re.search(r"(?i)win", line) for line in non_preserving), (
+        "README does not state that the .env.localtest value wins in the runner path: "
+        f"{non_preserving!r}"
+    )
+
+
+RUNNER_SCRIPT = LANE_ROOT / "run_local_tests.ps1"
+
+
+def test_runner_import_env_file_really_does_not_preserve_process_values() -> None:
+    """Anti-vacuity for the README claim: the runner's import has no preserve guard."""
+    assert RUNNER_SCRIPT.is_file(), f"{RUNNER_SCRIPT} does not exist"
+    text = RUNNER_SCRIPT.read_text(encoding="utf-8")
+    body = _ps_function_body(text, "Import-EnvFile")
+
+    assert body, "could not extract Import-EnvFile from run_local_tests.ps1"
+    assert "PreserveExisting" not in body, (
+        "run_local_tests.ps1's Import-EnvFile gained a PreserveExisting guard; the README "
+        f"statement that .env.localtest wins there would be wrong:\n{body}"
+    )
+    calls = re.findall(r"(?im)^\s*Import-EnvFile\s+-Path[^\r\n]*$", text)
+    assert calls, "run_local_tests.ps1 no longer imports an env file"
+    assert all("-PreserveExisting" not in call for call in calls), (
+        f"run_local_tests.ps1 calls Import-EnvFile with -PreserveExisting: {calls!r}"
+    )
+
+
