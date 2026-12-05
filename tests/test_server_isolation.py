@@ -27,11 +27,14 @@ Safety rules baked into this module:
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import socket
 import subprocess
+import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -372,9 +375,120 @@ class IsolationCleanup:
                 pass
 
 
+# ---------------------------------------------------------------------------
+# Lane-root server.pid classification (SUI-01 / R1)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProcessIdentity:
+    """The ``Win32_Process`` fields the lifecycle scripts compare, plus the PID."""
+
+    name: str
+    command_line: str
+    pid: Optional[int] = None
+
+
+def classify_lane_pid_file(
+    *,
+    exists: bool,
+    identity: Optional[ProcessIdentity],
+    repo_root: Path,
+    listener_pids: Optional[Iterable[int]] = None,
+    live_port: int = LIVE_PORT,
+) -> str:
+    """Return ``"absent"``, ``"foreign"`` or ``"live"`` for a lane-root pid file.
+
+    Pure decision: it mirrors ``Test-IsRepositoryServerProcess`` in
+    ``start_server.ps1`` without touching the file system or the process table.
+    ``live`` means a running python whose command line names this repository's
+    ``server.py`` at a real path boundary (so a ``server.py.bak`` lookalike
+    stays ``foreign``) **and** whose PID owns the listener on ``live_port``.
+
+    ``listener_pids`` are the PIDs that own the ``Listen`` socket on
+    ``live_port`` (``None`` or an empty set means ownership could not be
+    established). A process that merely carries the repository path in its
+    command line is a lookalike or a leftover, never a live instance; without
+    the ownership gate a stale lane-root ``server.pid`` would silently skip all
+    isolation tests forever.
+    """
+    if not exists:
+        return "absent"
+    if not 0 < int(live_port) < 65536:
+        raise ValueError(f"live_port must be a TCP port, got {live_port!r}")
+    if identity is None:
+        return "foreign"
+    if not identity.name or not identity.name.lower().startswith("py"):
+        return "foreign"
+    command_line = (identity.command_line or "").replace("/", "\\").strip()
+    if not command_line:
+        return "foreign"
+    expected = str(Path(repo_root) / "server.py").replace("/", "\\")
+    # Same anchoring as the lifecycle scripts: a boundary before the path
+    # (start, whitespace, quote, opening paren) and one after it (end,
+    # whitespace, quote, closing paren), so server.py.bak is not server.py.
+    separator = r"(?:^|[\s\"'(])"
+    end_boundary = r"(?=$|[\s\"')])"
+    pattern = re.compile(separator + re.escape(expected) + end_boundary, re.IGNORECASE)
+    if not pattern.search(command_line):
+        return "foreign"
+    owners = {int(pid) for pid in (listener_pids or ())}
+    if identity.pid is None or int(identity.pid) not in owners:
+        return "foreign"
+    return "live"
+
+
+def _lane_pid_file_verdict() -> str:
+    """Classify the repository-root ``server.pid`` of this checkout.
+
+    The single seam the ``isolation`` fixture and the lane-PID precondition
+    read, so tests can inject a verdict without touching the real file. The
+    listener ownership of the live port is resolved through the same
+    ``Get-NetTCPConnection`` primitive the lifecycle scripts use.
+    """
+    if not LANE_PID_FILE.exists():
+        return classify_lane_pid_file(exists=False, identity=None, repo_root=LANE_ROOT)
+    pid = _lane_pid_file_pid()
+    identity: Optional[ProcessIdentity] = None
+    if pid is not None:
+        resolved = _process_identity(pid)
+        if resolved is not None:
+            identity = ProcessIdentity(name=resolved[0], command_line=resolved[1], pid=pid)
+    return classify_lane_pid_file(
+        exists=True,
+        identity=identity,
+        repo_root=LANE_ROOT,
+        listener_pids=_owning_pids(LIVE_PORT),
+        live_port=LIVE_PORT,
+    )
+
+
+LIVE_LANE_SKIP_MESSAGE = (
+    "lane-root server.pid belongs to the running live proxy on 11435; "
+    "instance-bound isolation tests run in a disposable lane"
+)
+
+
+def _require_lane_pid_file_is_free() -> None:
+    """Precondition of the lane-root PID test: only an absent file is writable.
+
+    SUI-01 (R1.1/R1.2): a ``live`` verdict is a legitimate running instance and
+    skips the instance-bound test; a ``foreign`` entry stays a hard error because
+    the test would otherwise clobber an unexplained PID file.
+    """
+    verdict = _lane_pid_file_verdict()
+    if verdict == "live":
+        pytest.skip(LIVE_LANE_SKIP_MESSAGE)
+    if verdict == "foreign":
+        pytest.fail("precondition: lane-root server.pid exists")
+
+
 @pytest.fixture()
 def isolation(request: pytest.FixtureRequest) -> Iterable[IsolationCleanup]:
-    if LANE_PID_FILE.exists():
+    verdict = _lane_pid_file_verdict()
+    if verdict == "live":
+        pytest.skip(LIVE_LANE_SKIP_MESSAGE)
+    if verdict == "foreign":
         pytest.fail(
             "precondition: lane-root server.pid already exists; refusing to run "
             "isolation tests where a foreign/live instance could be stopped"
@@ -1306,7 +1420,7 @@ def test_test_runtime_directory_is_gitignored() -> None:
 
 def test_unknown_lane_pid_file_entry_is_left_untouched() -> None:
     """MINOR 4: cleanup must not treat an unrecorded lane-root PID as its own."""
-    assert not LANE_PID_FILE.exists(), "precondition: lane-root server.pid exists"
+    _require_lane_pid_file_is_free()
     port = _free_port()
     # A live listener the cleanup bookkeeping never recorded. Writing its PID into
     # the lane-root file must not make cleanup kill it or delete the file.
@@ -1611,4 +1725,549 @@ def test_readme_documents_the_validated_base_url_contract() -> None:
     assert any(re.search(r"(?i)abort", line) for line in base_lines), (
         "README.md does not state that a conflicting pre-set ACADEMICAI_TEST_BASE_URL aborts"
     )
+
+
+# ---------------------------------------------------------------------------
+# SUI-01: a live lane-root server.pid is a legitimate instance, not a defect
+# ---------------------------------------------------------------------------
+
+MODULE = sys.modules[__name__]
+
+OWNER_PID = 43210
+
+
+def _identity(name: str, command_line: str, pid: Optional[int] = None) -> ProcessIdentity:
+    return ProcessIdentity(name=name, command_line=command_line, pid=pid)
+
+
+def _inject_verdict(monkeypatch: pytest.MonkeyPatch, verdict: str) -> None:
+    """Drive the shared seam, so no real repo-root file is read or written."""
+    monkeypatch.setattr(MODULE, "_lane_pid_file_verdict", lambda: verdict)
+
+
+def test_classifier_reports_absent_without_a_pid_file() -> None:
+    assert classify_lane_pid_file(exists=False, identity=None, repo_root=LANE_ROOT) == "absent"
+
+
+def test_classifier_reports_foreign_when_the_pid_is_dead() -> None:
+    assert classify_lane_pid_file(exists=True, identity=None, repo_root=LANE_ROOT) == "foreign"
+
+
+def test_classifier_reports_foreign_for_a_non_python_process() -> None:
+    identity = _identity(
+        "powershell.exe",
+        f'pwsh -File "{LANE_ROOT / "server.py"}"',
+        OWNER_PID,
+    )
+
+    assert (
+        classify_lane_pid_file(
+            exists=True,
+            identity=identity,
+            repo_root=LANE_ROOT,
+            listener_pids={OWNER_PID},
+        )
+        == "foreign"
+    )
+
+
+def test_classifier_reports_live_only_when_the_pid_owns_the_live_port() -> None:
+    identity = _identity(
+        "python.exe",
+        f'"{PYTHON}" "{LANE_ROOT / "server.py"}"',
+        OWNER_PID,
+    )
+
+    assert (
+        classify_lane_pid_file(
+            exists=True,
+            identity=identity,
+            repo_root=LANE_ROOT,
+            listener_pids={OWNER_PID},
+            live_port=LIVE_PORT,
+        )
+        == "live"
+    )
+
+
+def test_classifier_keeps_a_repository_server_that_does_not_own_the_live_port_foreign() -> None:
+    """A stale PID that only looks like this repo's server must not skip tests."""
+    identity = _identity(
+        "python.exe",
+        f'"{PYTHON}" "{LANE_ROOT / "server.py"}"',
+        OWNER_PID,
+    )
+
+    assert (
+        classify_lane_pid_file(
+            exists=True,
+            identity=identity,
+            repo_root=LANE_ROOT,
+            listener_pids={OWNER_PID + 1},
+            live_port=LIVE_PORT,
+        )
+        == "foreign"
+    )
+    # Without an ownership proof (no owners resolvable) the verdict is the same.
+    assert (
+        classify_lane_pid_file(
+            exists=True,
+            identity=identity,
+            repo_root=LANE_ROOT,
+            listener_pids=set(),
+            live_port=LIVE_PORT,
+        )
+        == "foreign"
+    )
+
+
+def test_classifier_keeps_a_server_py_bak_lookalike_foreign() -> None:
+    lookalike = LANE_ROOT / "server.py.bak"
+    identity = _identity(
+        "python.exe",
+        f'"{PYTHON}" "{lookalike}"',
+        OWNER_PID,
+    )
+
+    assert (
+        classify_lane_pid_file(
+            exists=True,
+            identity=identity,
+            repo_root=LANE_ROOT,
+            listener_pids={OWNER_PID},
+            live_port=LIVE_PORT,
+        )
+        == "foreign"
+    )
+
+
+def test_isolation_fixture_skips_but_does_not_fail_for_a_live_lane_pid_file(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _inject_verdict(monkeypatch, "live")
+
+    with pytest.raises(pytest.skip.Exception) as excinfo:
+        request.getfixturevalue("isolation")
+
+    message = str(excinfo.value)
+    assert "live" in message.lower(), f"the skip message does not name the live instance: {message!r}"
+    assert "lane" in message.lower(), f"the skip message does not point at a lane: {message!r}"
+
+
+def test_isolation_fixture_still_fails_for_a_foreign_lane_pid_file(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _inject_verdict(monkeypatch, "foreign")
+
+    with pytest.raises(pytest.fail.Exception):
+        request.getfixturevalue("isolation")
+
+
+def test_isolation_fixture_reads_the_classifier_seam() -> None:
+    """The fixture must decide through the injectable seam, not a bare exists()."""
+    source = inspect.getsource(MODULE.isolation)
+
+    assert "_lane_pid_file_verdict()" in source, (
+        "the isolation fixture no longer classifies the lane-root server.pid through "
+        f"{_lane_pid_file_verdict.__name__}:\n{source}"
+    )
+    assert "if LANE_PID_FILE.exists()" not in source, (
+        "the isolation fixture is back to a bare existence check, which cannot tell a live "
+        f"instance from foreign garbage:\n{source}"
+    )
+
+
+def _static_pin_tests() -> list:
+    """Static pins that must run under a live instance."""
+    names = (
+        "test_start_failure_branches_tear_down_the_whole_process_tree",
+        "test_start_attempt_tree_kill_helper_uses_taskkill_with_tree_flag",
+        "test_processes_doc_documents_the_base_url_abort",
+        "test_effects_doc_states_pid_file_is_written_before_bind",
+        "test_readme_documents_the_validated_base_url_contract",
+        "test_lifecycle_scripts_default_to_live_port_and_lane_pid_file",
+        "test_stop_removes_pid_file_only_after_rechecking_its_content",
+        "test_test_runtime_directory_is_gitignored",
+    )
+    return [getattr(MODULE, name) for name in names]
+
+
+def test_static_pins_are_not_gated_by_the_isolation_fixture() -> None:
+    """R1.3: tree-kill/doc pins keep running when a live instance exists."""
+    isolation_fixture = MODULE.isolation
+    # pytest <9 spells the marker ``_pytestfixturefunction``, pytest 9
+    # ``_fixture_function_marker``; a missing marker is itself a failure.
+    marker = getattr(isolation_fixture, "_fixture_function_marker", None) or getattr(
+        isolation_fixture, "_pytestfixturefunction", None
+    )
+    assert marker is not None, (
+        "could not read the fixture marker of isolation; the autouse gate below would be vacuous"
+    )
+    assert not marker.autouse, (
+        "the isolation fixture became autouse; it would skip the static pins as well"
+    )
+
+    for pin in _static_pin_tests():
+        parameters = inspect.signature(pin).parameters
+        assert "isolation" not in parameters, (
+            f"{pin.__name__} depends on the isolation fixture, so a live lane-root "
+            "server.pid would skip this static pin"
+        )
+        assert "request" not in parameters, (
+            f"{pin.__name__} takes request and could pull the isolation fixture indirectly"
+        )
+        assert not getattr(pin, "pytestmark", ()), (
+            f"{pin.__name__} is gated by a pytest marker: {pin.pytestmark!r}"
+        )
+
+
+def test_unknown_lane_pid_entry_skips_for_live_and_fails_for_foreign(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SUI-01: the writable-root test skips on live, but foreign stays a hard error."""
+    _inject_verdict(monkeypatch, "live")
+    with pytest.raises(pytest.skip.Exception) as excinfo:
+        _require_lane_pid_file_is_free()
+    assert "live" in str(excinfo.value).lower(), (
+        f"the skip message does not name the live instance: {str(excinfo.value)!r}"
+    )
+
+    _inject_verdict(monkeypatch, "foreign")
+    with pytest.raises(pytest.fail.Exception):
+        _require_lane_pid_file_is_free()
+
+    _inject_verdict(monkeypatch, "absent")
+    assert _require_lane_pid_file_is_free() is None
+
+
+def test_unknown_lane_pid_entry_uses_the_shared_seam() -> None:
+    source = inspect.getsource(MODULE.test_unknown_lane_pid_file_entry_is_left_untouched)
+
+    assert "_require_lane_pid_file_is_free()" in source, (
+        "test_unknown_lane_pid_file_entry_is_left_untouched no longer gates on the shared "
+        f"verdict helper:\n{source}"
+    )
+    assert "assert not LANE_PID_FILE.exists()" not in source, (
+        "test_unknown_lane_pid_file_entry_is_left_untouched is back to a bare existence "
+        f"check, which fails in the primary checkout:\n{source}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# SUI-FINAL-fix-001 MINOR 2: the seam itself reads the PID file and resolves the
+# listener owners of 11435 (no live listener required)
+# ---------------------------------------------------------------------------
+
+
+def test_lane_pid_file_verdict_is_absent_for_a_missing_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(MODULE, "LANE_PID_FILE", tmp_path / "server.pid")
+
+    assert _lane_pid_file_verdict() == "absent"
+
+
+def _exited_python_pid(tmp_path: Path) -> Optional[int]:
+    """Return the PID of a python that has exited and no longer resolves."""
+    for _ in range(3):
+        exited = subprocess.Popen(
+            [str(PYTHON), "-c", "pass"],
+            cwd=str(tmp_path),
+            env=_clean_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        exited.wait(timeout=60.0)
+        if _process_identity(exited.pid) is None:
+            return exited.pid
+    return None
+
+
+def test_lane_pid_file_verdict_is_foreign_for_a_dead_pid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid = _exited_python_pid(tmp_path)
+    if pid is None:
+        pytest.skip("the host recycled every exited python PID within the retry budget")
+
+    pid_file = tmp_path / "server.pid"
+    _write_pid_file(pid_file, pid)
+    monkeypatch.setattr(MODULE, "LANE_PID_FILE", pid_file)
+
+    assert _lane_pid_file_verdict() == "foreign", (
+        f"a lane-root server.pid naming dead PID {pid} was not classified foreign"
+    )
+
+
+def test_lane_pid_file_verdict_is_foreign_for_a_repository_server_py_without_the_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repo path in the command line is not enough: the PID must own 11435.
+
+    A real python child carries ``<LANE_ROOT>/server.py`` as an argument but
+    listens on no port. Without the ownership gate the seam reported ``live``
+    and every instance-bound isolation test skipped forever.
+    """
+    server_py = str(LANE_ROOT / "server.py")
+    child = subprocess.Popen(
+        [str(PYTHON), "-c", "import time;time.sleep(30)", server_py],
+        cwd=str(tmp_path),
+        env=_clean_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    pid_file = tmp_path / "server.pid"
+    try:
+        deadline = time.monotonic() + 30.0
+        identity: Optional[tuple[str, str]] = None
+        while time.monotonic() < deadline:
+            identity = _process_identity(child.pid)
+            if (
+                identity is not None
+                and identity[0].lower().startswith("py")
+                and server_py in identity[1]
+            ):
+                break
+            assert child.poll() is None, (
+                f"the decoy python {child.pid} exited early (rc={child.returncode})"
+            )
+            time.sleep(0.2)
+
+        assert identity is not None, (
+            f"precondition: PID {child.pid} of the decoy python is not resolvable"
+        )
+        name, command_line = identity
+        assert name.lower().startswith("py"), (
+            f"precondition: the decoy process runs as {name!r}, so the classifier "
+            "would reject it before the path check"
+        )
+        assert server_py in command_line, (
+            f"precondition: the decoy command line does not carry {server_py}: "
+            f"{command_line!r}"
+        )
+        assert child.pid not in _owning_pids(LIVE_PORT), (
+            f"precondition: the decoy PID {child.pid} owns the listener on the live "
+            f"port {LIVE_PORT}"
+        )
+
+        _write_pid_file(pid_file, child.pid)
+        monkeypatch.setattr(MODULE, "LANE_PID_FILE", pid_file)
+
+        assert _lane_pid_file_verdict() == "foreign", (
+            f"PID {child.pid} carries {server_py} in its command line but does not own "
+            f"the listener on {LIVE_PORT}; the seam reported it as a live instance and "
+            "would skip every instance-bound isolation test"
+        )
+    finally:
+        if child.poll() is None:
+            subprocess.run(
+                ["taskkill", "/PID", str(child.pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+
+
+def test_lane_pid_file_verdict_is_live_for_the_process_owning_the_listener(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SUI-FINAL-fix-002: the positive arm must resolve the listener owner, not argv.
+
+    A real python child binds the (monkeypatched) live port and carries
+    ``<LANE_ROOT>/server.py`` in its command line, so both halves of the verdict
+    are genuine: the repository path and the listen-socket ownership. The PID
+    written to the pid file is the socket owner reported by
+    ``Get-NetTCPConnection``; ``Popen.pid`` is only the venv launcher and owns no
+    socket. Dropping ``pid=`` from ``ProcessIdentity`` or passing
+    ``listener_pids=None`` makes the same input classify as ``foreign``, which
+    would stop every legitimate live instance from skipping the isolation tests.
+    """
+    port = _free_port()
+    server_py = str(LANE_ROOT / "server.py")
+    listener_code = (
+        "import socket,time;"
+        f"s=socket.socket();s.bind(('127.0.0.1',{port}));s.listen(5);time.sleep(300)"
+    )
+    child = subprocess.Popen(
+        [str(PYTHON), "-c", listener_code, server_py],
+        cwd=str(tmp_path),
+        env=_clean_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    pid_file = tmp_path / "server.pid"
+    owner_pids: set[int] = set()
+    try:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline and not _port_open(port):
+            assert child.poll() is None, f"the live-port listener exited early (rc={child.returncode})"
+            time.sleep(0.1)
+        assert _port_open(port), f"the live-port listener never bound port {port}"
+
+        # ``.venv/Scripts/python.exe`` is a launcher shim: the PID that owns the
+        # socket is the child interpreter, never ``child.pid``.
+        owner_pids = _owning_pids(port)
+        assert owner_pids, f"could not determine the owner of the listener on port {port}"
+        owner_pid = sorted(owner_pids)[0]
+
+        identity = _process_identity(owner_pid)
+        assert identity is not None, (
+            f"precondition: the listener owner PID {owner_pid} is not resolvable, so the "
+            "seam could not compare its command line"
+        )
+        name, command_line = identity
+        assert name.lower().startswith("py"), (
+            f"precondition: the listener owner PID {owner_pid} runs as {name!r}, so the "
+            "classifier would reject it before the path check"
+        )
+        assert server_py in command_line, (
+            f"precondition: the listener owner PID {owner_pid} does not carry {server_py} "
+            f"in its command line: {command_line!r}"
+        )
+
+        _write_pid_file(pid_file, owner_pid)
+        monkeypatch.setattr(MODULE, "LANE_PID_FILE", pid_file)
+        monkeypatch.setattr(MODULE, "LIVE_PORT", port)
+
+        assert _lane_pid_file_verdict() == "live", (
+            f"PID {owner_pid} carries {server_py} in its command line and owns the listen "
+            f"socket on port {port}, but the seam did not classify it as a live instance; "
+            "the isolation tests would fail in the primary checkout instead of skipping"
+        )
+    finally:
+        if child.poll() is None:
+            subprocess.run(
+                ["taskkill", "/PID", str(child.pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+        _kill_pids([child], owner_pids - {child.pid})
+
+
+# ---------------------------------------------------------------------------
+# SUI-FINAL-fix-002 F2: the docs must not over-claim what "live" means
+# ---------------------------------------------------------------------------
+
+
+def _isolation_claim_line(path: Path, anchor: str) -> str:
+    """Return the doc line that states the isolation precondition, or ``""``."""
+    for line in _doc(path).splitlines():
+        if anchor in line and ("server.pid" in line or "server.pid`" in line):
+            return line
+    return ""
+
+
+@pytest.mark.parametrize(
+    ("path", "anchor"),
+    (
+        (EFFECTS_DOC, "Isolationstests"),
+        (PROCESSES_DOC, "Isolationstests"),
+        (README_DOC, "isolation tests"),
+    ),
+    ids=("effects.md", "processes.md", "README.md"),
+)
+def test_isolation_docs_require_listener_ownership_for_live(path: Path, anchor: str) -> None:
+    """A repo ``server.py`` without the socket must be foreign, never skip-worthy."""
+    line = _isolation_claim_line(path, anchor)
+    assert line, f"{path.name} has no isolation precondition line mentioning server.pid"
+    lowered = line.lower()
+
+    assert "11435" in line, (
+        f"{path.name} does not name the live port 11435 in its isolation precondition: {line!r}"
+    )
+    ownership = (
+        "listen-socket" in lowered
+        or "listen socket" in lowered
+        or "owns the listen" in lowered
+        or "besitzt den listen" in lowered
+        or "besitzt den listen-socket" in lowered
+    )
+    assert ownership, (
+        f"{path.name} does not state that the PID must own the listen socket on 11435: {line!r}"
+    )
+    foreign = "fremd" in lowered or "foreign" in lowered
+    assert foreign, (
+        f"{path.name} does not state that a server.py without the socket is foreign: {line!r}"
+    )
+    hard = "harter fehler" in lowered or "hard failure" in lowered or "hard error" in lowered
+    assert hard, (
+        f"{path.name} does not state that the foreign case stays a hard failure: {line!r}"
+    )
+    assert "skip" in lowered, (
+        f"{path.name} no longer says that only the live case skips the isolation tests: {line!r}"
+    )
+
+
+def test_readme_scopes_the_process_test_key_rule_to_start_test_server() -> None:
+    """README: the preserving import belongs to start_test_server.ps1, not the runner."""
+    text = _doc(README_DOC)
+
+    direct = [
+        line
+        for line in text.splitlines()
+        if "start_test_server.ps1" in line and "PreserveExisting" in line
+    ]
+    assert direct, "README no longer documents the preserving import of start_test_server.ps1"
+    assert any(re.search(r"(?i)\bdirect", line) for line in direct), (
+        "README presents the preserving key/port rule without scoping it to direct "
+        f"start_test_server.ps1 calls: {direct!r}"
+    )
+
+    runner = [
+        line
+        for line in text.splitlines()
+        if "run_local_tests.ps1" in line and ".env.localtest" in line
+    ]
+    assert runner, "README does not mention run_local_tests.ps1 and .env.localtest together"
+    non_preserving = [
+        line
+        for line in runner
+        if re.search(r"(?i)non-preserving|own, non-preserving|nicht erhaltend", line)
+    ]
+    assert non_preserving, (
+        "README does not state that run_local_tests.ps1 has its own non-preserving "
+        f"Import-EnvFile, so .env.localtest wins there: {runner!r}"
+    )
+    assert any(re.search(r"(?i)win", line) for line in non_preserving), (
+        "README does not state that the .env.localtest value wins in the runner path: "
+        f"{non_preserving!r}"
+    )
+
+
+RUNNER_SCRIPT = LANE_ROOT / "run_local_tests.ps1"
+
+
+def test_runner_import_env_file_really_does_not_preserve_process_values() -> None:
+    """Anti-vacuity for the README claim: the runner's import has no preserve guard."""
+    assert RUNNER_SCRIPT.is_file(), f"{RUNNER_SCRIPT} does not exist"
+    text = RUNNER_SCRIPT.read_text(encoding="utf-8")
+    body = _ps_function_body(text, "Import-EnvFile")
+
+    assert body, "could not extract Import-EnvFile from run_local_tests.ps1"
+    assert "PreserveExisting" not in body, (
+        "run_local_tests.ps1's Import-EnvFile gained a PreserveExisting guard; the README "
+        f"statement that .env.localtest wins there would be wrong:\n{body}"
+    )
+    calls = re.findall(r"(?im)^\s*Import-EnvFile\s+-Path[^\r\n]*$", text)
+    assert calls, "run_local_tests.ps1 no longer imports an env file"
+    assert all("-PreserveExisting" not in call for call in calls), (
+        f"run_local_tests.ps1 calls Import-EnvFile with -PreserveExisting: {calls!r}"
+    )
+
 

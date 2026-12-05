@@ -294,8 +294,11 @@ Offline mode:
 E2E mode:
 
 - requires `ACADEMICAI_BASE_URL`, `ACADEMICAI_CLIENT_ID`, and `ACADEMICAI_CLIENT_SECRET` in `.env.localtest`
-- uses `ACADEMICAI_TEST_PROXY_API_KEY` from `.env.localtest` for the local proxy side
+- key and port precedence when `.\start_test_server.ps1` is called **directly**: an explicitly set process-env `ACADEMICAI_TEST_PROXY_API_KEY` / `ACADEMICAI_TEST_PORT` wins over `.env.localtest` (`Import-EnvFile -PreserveExisting`); otherwise the test value from the file is used; only if no test key resolves anywhere does an inherited `ACADEMICAI_PROXY_API_KEY` stay unchanged, and the server then validates that inherited value fail-closed (the e2e client's test key would be rejected, not silently accepted)
+- `.\run_local_tests.ps1 -Mode e2e` imports `.env.localtest` with its **own, non-preserving** `Import-EnvFile`, so key and port come from the file and win over a process-env value there; the runner then passes the resolved port to `start_test_server.ps1` and pins `ACADEMICAI_TEST_BASE_URL` from that same port, so key and port stay self-consistent with the instance it starts
 - validates `ACADEMICAI_TEST_BASE_URL` before a run: a pre-set value (process environment or `.env.localtest`) that names another port than the resolved `ACADEMICAI_TEST_PORT`, the live port `11435`, or is unparsable aborts with exit 1; otherwise the runner pins the base URL unconditionally to `http://127.0.0.1:<port>` of the instance it starts
+
+Instance-bound isolation tests (`tests/test_server_isolation.py`) start real servers on free foreign ports and therefore need a writable repo root. "Live" requires **both** halves: a `server.pid` in the repo root whose PID belongs to a running `server.py` of this repository, **and** that this very PID owns the listen socket on `11435` (`Get-NetTCPConnection -LocalPort 11435 -State Listen` → `OwningProcess`). A `server.py` of this repository that does not own the socket — a stale PID or a process that never bound the port — is foreign and a hard failure, as is an unresolvable PID; only a real live instance makes the instance-bound tests skip with a clear message. In a lane they run fully.
 
 Quick start for local testing:
 
@@ -559,6 +562,8 @@ Or via pytest directly:
 ```powershell
 pytest -q
 ```
+
+`pytest -q` also collects the e2e tests: in the primary checkout, with backend credentials present (`.env` / `.env.localtest`), they start an instance via `start_test_server.ps1` and send real requests to the AcademicAI backend, which costs tokens. `.\run_local_tests.ps1 -Mode offline` is the cheap path: it runs `pytest -q -m "not e2e"`, starts no server and needs no backend credentials.
 
 To run end-to-end tests against the live AcademicAI backend (requires credentials configured in `.env.localtest`):
 
