@@ -1,0 +1,1352 @@
+"""Process-isolation coverage for the proxy test lifecycle (ISO-01 / R1).
+
+The tests exercise the real PowerShell entry points (``start_server.ps1``,
+``stop_server.ps1``, ``start_test_server.ps1``) with per-instance ports and PID
+files on free, foreign ports.
+
+Safety rules baked into this module:
+
+* The live proxy on ``127.0.0.1:11435`` (and the historical test port ``11436``)
+  is never used as a test port. ``11435`` is only *observed* read-only (owner
+  lookup, socket probe) or passed as an argument the scripts reject before they
+  bind anything; the tests never start, stop or reconfigure the live instance.
+* The tests themselves never read ``.env`` / ``.env.localtest`` contents and
+  never assert on their values. When ``.env.localtest`` is absent, a
+  comment-only placeholder is written so the current ``start_test_server.ps1``
+  pre-check succeeds, and it is removed afterwards. The script under test may
+  still import backend credentials from ``.env``; that is the script's behaviour,
+  not a value the tests inspect.
+* Cleanup terminates only PIDs this test read from its own per-instance PID
+  files, a listener on one of the ports the test itself chose (failure-path
+  leak guard), or the foreign listener the test started itself. The lane-root
+  ``server.pid`` is never a PID source: it is killed (and the file removed) only
+  when its PID is one of those recorded PIDs. An unknown lane-root PID is left
+  untouched and is reported in the failure message only when the test already
+  failed.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import socket
+import subprocess
+import time
+from pathlib import Path
+from typing import Iterable, Optional
+
+import httpx
+import pytest
+
+LANE_ROOT = Path(__file__).resolve().parents[1]
+PYTHON = LANE_ROOT / ".venv" / "Scripts" / "python.exe"
+START_SCRIPT = LANE_ROOT / "start_server.ps1"
+STOP_SCRIPT = LANE_ROOT / "stop_server.ps1"
+START_TEST_SCRIPT = LANE_ROOT / "start_test_server.ps1"
+LANE_PID_FILE = LANE_ROOT / "server.pid"
+TEST_RUNTIME = LANE_ROOT / ".test-runtime"
+
+LIVE_PORT = 11435
+RESERVED_PORTS = frozenset({LIVE_PORT, 11436})
+
+PROXY_KEY = "isolation-test-key-123456"
+PWSH = ("pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File")
+
+HEALTH_TIMEOUT_S = 45.0
+
+pytestmark = pytest.mark.skipif(
+    not PYTHON.exists() or any(not script.exists() for script in (START_SCRIPT, STOP_SCRIPT, START_TEST_SCRIPT)),
+    reason="lane python/venv or lifecycle PowerShell scripts are missing",
+)
+
+
+# ---------------------------------------------------------------------------
+# Ports and HTTP helpers
+# ---------------------------------------------------------------------------
+
+
+def _free_port(exclude: Iterable[int] = ()) -> int:
+    """Return a currently free loopback port that is not a live/test port."""
+    excluded = set(exclude)
+    for _ in range(50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if port not in RESERVED_PORTS and port not in excluded:
+            return port
+    raise RuntimeError("could not allocate a free loopback port")
+
+
+def _port_open(port: int, timeout: float = 0.5) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _http_get(port: int, path: str = "/health") -> Optional[httpx.Response]:
+    try:
+        return httpx.get(
+            f"http://127.0.0.1:{port}{path}",
+            timeout=1.5,
+            trust_env=False,
+        )
+    except (httpx.HTTPError, OSError):
+        return None
+
+
+def _wait_http_ok(port: int, path: str = "/health", timeout: float = HEALTH_TIMEOUT_S) -> Optional[httpx.Response]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = _http_get(port, path)
+        if response is not None and response.status_code == 200:
+            return response
+        time.sleep(0.25)
+    return None
+
+
+def _wait_port_closed(port: int, timeout: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _port_open(port):
+            return True
+        time.sleep(0.1)
+    return not _port_open(port)
+
+
+# ---------------------------------------------------------------------------
+# Environment and script helpers
+# ---------------------------------------------------------------------------
+
+
+def _clean_env() -> dict[str, str]:
+    """Inherit the process environment without any ACADEMICAI_* settings."""
+    return {key: value for key, value in os.environ.items() if not key.upper().startswith("ACADEMICAI_")}
+
+
+def _proxy_env(
+    tmp_path: Path,
+    *,
+    port: int,
+    pid_file: Optional[Path] = None,
+    test_port: Optional[int] = None,
+) -> dict[str, str]:
+    env = _clean_env()
+    env.update(
+        {
+            "ACADEMICAI_PROXY_API_KEY": PROXY_KEY,
+            "ACADEMICAI_HEALTH_CHECK_BACKEND": "false",
+            "ACADEMICAI_ENABLE_COST_MONITORING": "false",
+            "ACADEMICAI_ENABLE_LOCAL_COST_TRACKING": "false",
+            "ACADEMICAI_OPENCODE_CONFIG_FILE": str(tmp_path / "no-opencode.json"),
+            "ACADEMICAI_PROXY_LOG_FILE": str(tmp_path / "instance-server.log"),
+            "ACADEMICAI_PROXY_ERR_FILE": str(tmp_path / "instance-server.err.log"),
+            "ACADEMICAI_PROXY_PORT": str(port),
+        }
+    )
+    if pid_file is not None:
+        env["ACADEMICAI_PID_FILE"] = str(pid_file)
+    if test_port is not None:
+        env["ACADEMICAI_TEST_PORT"] = str(test_port)
+    return env
+
+
+def _run_script(script: Path, env: dict[str, str], timeout: float = 90.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*PWSH, str(script)],
+        cwd=str(LANE_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def _read_pid(path: Path, timeout: float = 10.0) -> Optional[int]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            lines = path.read_text(encoding="utf-8-sig").strip().splitlines()
+        except (FileNotFoundError, OSError):
+            lines = []
+        if lines:
+            raw = lines[0].strip()
+            if raw.isdigit():
+                return int(raw)
+        time.sleep(0.1)
+    return None
+
+
+def _owning_pids(port: int, state: str = "Listen") -> set[int]:
+    """Return process IDs that own a TCP socket on ``port`` in ``state``.
+
+    Uses ``Get-NetTCPConnection`` through PowerShell, the same primitive the
+    lifecycle scripts rely on, and falls back to an empty set on any failure.
+    """
+    command = (
+        f"Get-NetTCPConnection -LocalPort {int(port)} -State {state} "
+        "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess"
+    )
+    completed = subprocess.run(
+        ["pwsh", "-NoProfile", "-Command", command],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    owners: set[int] = set()
+    for line in (completed.stdout or "").splitlines():
+        raw = line.strip()
+        if raw.isdigit():
+            owners.add(int(raw))
+    return owners
+
+
+def _write_pid_file(path: Path, pid: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{int(pid)}\n", encoding="utf-8")
+
+
+def _process_identity(pid: int) -> Optional[tuple[str, str]]:
+    """Return ``(name, command line)`` of a live process, or ``None``.
+
+    Uses ``Get-CimInstance`` like the lifecycle scripts so a test can assert its
+    own precondition: the process the scripts would inspect is a python whose
+    command line carries the lookalike argument.
+    """
+    command = (
+        f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {int(pid)}' "
+        "-ErrorAction SilentlyContinue; "
+        "if ($p) { Write-Output $p.Name; Write-Output $p.CommandLine }"
+    )
+    completed = subprocess.run(
+        ["pwsh", "-NoProfile", "-Command", command],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    lines = (completed.stdout or "").splitlines()
+    if not lines or not lines[0].strip():
+        return None
+    name = lines[0].strip()
+    command_line = lines[1].strip() if len(lines) > 1 else ""
+    return name, command_line
+
+
+def _start_server_python(port: int, cwd: Path) -> Optional[subprocess.Popen[str]]:
+    """Start a foreign, non-repository python listener on ``port``.
+
+    Returns the python process, but note that on Windows ``python -m
+    http.server`` may hand the listener to a child; callers use
+    :func:`_owning_pids` for the real owner.
+    """
+    process = subprocess.Popen(
+        [str(PYTHON), "-m", "http.server", str(port), "--bind", "127.0.0.1"],
+        cwd=str(cwd),
+        env=_clean_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if _wait_http_ok(port, path="/", timeout=30.0) is None:
+        process.kill()
+        process.wait(timeout=10.0)
+        return None
+    return process
+
+
+def _kill_pids(processes: Iterable[Optional[subprocess.Popen[str]]], owners: Iterable[int]) -> None:
+    for process in processes:
+        if process is not None and process.poll() is None:
+            process.kill()
+            try:
+                process.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                pass
+    for pid in sorted(set(owners)):
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/F"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Cleanup bookkeeping
+# ---------------------------------------------------------------------------
+
+
+_RECORDED_PIDS: set[int] = set()
+
+LANE_PID_SECTION = "isolation lane-root server.pid"
+
+
+def _lane_pid_file_pid() -> Optional[int]:
+    """Return the PID named in the lane-root ``server.pid``, if it holds one."""
+    if not LANE_PID_FILE.exists():
+        return None
+    try:
+        lines = LANE_PID_FILE.read_text(encoding="utf-8-sig").strip().splitlines()
+    except (FileNotFoundError, OSError):
+        return None
+    raw = lines[0].strip() if lines else ""
+    return int(raw) if raw.isdigit() else None
+
+
+class LanePidFileReporter:
+    """Report an unowned lane-root ``server.pid`` in the message of a failure.
+
+    Registered by the ``isolation`` fixture, so it only observes tests that use
+    the cleanup bookkeeping. It never touches the file or the process: an entry
+    that no test recorded was left alone, and saying so is all this hook does.
+    """
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_makereport(self, item: pytest.Item, call: pytest.CallInfo[None]):
+        report = yield
+        if not report.failed:
+            return report
+        leftover = _lane_pid_file_pid()
+        already_reported = any(title == LANE_PID_SECTION for title, _ in report.sections)
+        if leftover is not None and leftover not in _RECORDED_PIDS and not already_reported:
+            report.sections.append(
+                (
+                    LANE_PID_SECTION,
+                    f"{LANE_PID_FILE} holds PID {leftover}, which this test did not start; "
+                    "it was left untouched (no taskkill, file kept).",
+                )
+            )
+        return report
+
+
+class IsolationCleanup:
+    """Kills only PIDs this test recorded from its own per-instance PID files.
+
+    A lane-root ``server.pid`` is only ever killed and removed when the PID it
+    names is one of those recorded PIDs. The file is never used to *discover* a
+    PID: an unknown entry is left untouched and, if the test already failed, is
+    reported as an extra failure section instead of being terminated.
+    """
+
+    def __init__(self) -> None:
+        self._pids: set[int] = set()
+
+    def record(self, pid: Optional[int]) -> None:
+        if pid is not None and pid > 0:
+            self._pids.add(int(pid))
+            _RECORDED_PIDS.add(int(pid))
+
+    def record_file(self, path: Path, timeout: float = 10.0) -> Optional[int]:
+        pid = _read_pid(path, timeout=timeout)
+        self.record(pid)
+        return pid
+
+    def kill_all(self) -> None:
+        for pid in sorted(self._pids):
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+        # The lane-root file is never a source of PIDs to kill: only remove it
+        # when it names a process this test recorded and already terminated.
+        lane_pid = _lane_pid_file_pid()
+        if lane_pid is not None and lane_pid in self._pids:
+            try:
+                LANE_PID_FILE.unlink()
+            except OSError:
+                pass
+
+
+@pytest.fixture()
+def isolation(request: pytest.FixtureRequest) -> Iterable[IsolationCleanup]:
+    if LANE_PID_FILE.exists():
+        pytest.fail(
+            "precondition: lane-root server.pid already exists; refusing to run "
+            "isolation tests where a foreign/live instance could be stopped"
+        )
+    # start_server.ps1 redirects the child's console output into the lane. Those
+    # files are gitignored; remove only ones this test created, after the PIDs
+    # are gone so no live child recreates or locks them.
+    lane_artifacts = (
+        LANE_ROOT / "console.log",
+        LANE_ROOT / "server.log",
+        LANE_ROOT / "server.err.log",
+    )
+    preexisting = {path for path in lane_artifacts if path.exists()}
+    cleanup = IsolationCleanup()
+    reporter = LanePidFileReporter()
+    request.config.pluginmanager.register(reporter, "iso-lane-pid-reporter")
+    try:
+        yield cleanup
+    finally:
+        # Cleanup kills only recorded PIDs; the lane-root file is never read as a
+        # source of PIDs to terminate. An unknown entry stays and is reported by
+        # the reporter above only if the test already failed.
+        cleanup.kill_all()
+        request.config.pluginmanager.unregister(reporter)
+        for path in lane_artifacts:
+            if path in preexisting:
+                continue
+            for _ in range(20):
+                if not path.exists():
+                    break
+                try:
+                    path.unlink()
+                except OSError:
+                    time.sleep(0.1)
+
+
+@pytest.fixture()
+def env_localtest_placeholder() -> Iterable[Path]:
+    """Satisfy start_test_server.ps1's current file pre-check without reading it."""
+    path = LANE_ROOT / ".env.localtest"
+    created = not path.exists()
+    if created:
+        path.write_text(
+            "# placeholder written by tests/test_server_isolation.py\n",
+            encoding="utf-8",
+        )
+    try:
+        yield path
+    finally:
+        if created:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+class ProxyInstance:
+    """One isolated proxy started through start_server.ps1."""
+
+    def __init__(self, name: str, port: int, pid_file: Path, tmp_path: Path) -> None:
+        self.name = name
+        self.port = port
+        self.pid_file = Path(pid_file)
+        self.env = _proxy_env(tmp_path, port=port, pid_file=self.pid_file)
+        self.process: Optional[subprocess.Popen[str]] = None
+        self.output = ""
+
+    def launch(self) -> None:
+        self.process = subprocess.Popen(
+            [*PWSH, str(START_SCRIPT)],
+            cwd=str(LANE_ROOT),
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    def collect(self, timeout: float = 90.0) -> int:
+        assert self.process is not None
+        output, _ = self.process.communicate(timeout=timeout)
+        self.output = output or ""
+        return int(self.process.returncode)
+
+    def start(self) -> int:
+        self.launch()
+        return self.collect()
+
+
+def _assert_instance_healthy(
+    instance: ProxyInstance,
+    isolation: IsolationCleanup,
+    timeout: float = HEALTH_TIMEOUT_S,
+) -> httpx.Response:
+    response = _wait_http_ok(instance.port, timeout=timeout)
+    isolation.record_file(instance.pid_file, timeout=2.0)
+    assert response is not None, (
+        f"instance {instance.name} on port {instance.port} did not answer GET /health with 200. "
+        f"start_server.ps1 output: {instance.output!r}; "
+        f"lane-root server.pid exists: {LANE_PID_FILE.exists()}; "
+        f"instance pid file exists: {instance.pid_file.exists()}"
+    )
+    return response
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+
+def test_two_instances_run_concurrently_with_isolated_pid_files(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+) -> None:
+    port_a = _free_port()
+    port_b = _free_port((port_a,))
+
+    instance_a = ProxyInstance("A", port_a, tmp_path / "instance-a.pid", tmp_path)
+    instance_b = ProxyInstance("B", port_b, tmp_path / "instance-b.pid", tmp_path)
+
+    # A is started first, then B is started while A is already serving: both
+    # instances must be live at the same time on their own foreign ports.
+    returncode_a = instance_a.start()
+    _assert_instance_healthy(instance_a, isolation)
+
+    returncode_b = instance_b.start()
+    _assert_instance_healthy(instance_b, isolation)
+
+    pid_a = _read_pid(instance_a.pid_file, timeout=2.0)
+    pid_b = _read_pid(instance_b.pid_file, timeout=2.0)
+    isolation.record(pid_a)
+    isolation.record(pid_b)
+
+    assert returncode_a == 0, f"start_server.ps1 for A failed: rc={returncode_a} output={instance_a.output!r}"
+    assert returncode_b == 0, f"start_server.ps1 for B failed: rc={returncode_b} output={instance_b.output!r}"
+
+    assert pid_a is not None, f"instance A did not record its PID in {instance_a.pid_file}"
+    assert pid_b is not None, f"instance B did not record its PID in {instance_b.pid_file}"
+    assert pid_a != pid_b, f"instances A and B share the same recorded PID ({pid_a})"
+
+    # Concurrent liveness after both starts.
+    assert _wait_http_ok(port_a, timeout=5.0) is not None, "instance A stopped answering after instance B started"
+    assert _wait_http_ok(port_b, timeout=5.0) is not None, "instance B is not reachable"
+
+    assert not LANE_PID_FILE.exists(), (
+        "start_server.ps1 wrote the shared lane-root server.pid for an isolated instance; "
+        "per-instance ACADEMICAI_PID_FILE must be used"
+    )
+
+
+def test_stopping_instance_a_keeps_b_and_removes_only_a_pid_file(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+) -> None:
+    port_a = _free_port()
+    port_b = _free_port((port_a,))
+
+    instance_a = ProxyInstance("A", port_a, tmp_path / "instance-a.pid", tmp_path)
+    instance_b = ProxyInstance("B", port_b, tmp_path / "instance-b.pid", tmp_path)
+
+    instance_a.start()
+    _assert_instance_healthy(instance_a, isolation)
+
+    instance_b.start()
+    _assert_instance_healthy(instance_b, isolation)
+
+    pid_a = _read_pid(instance_a.pid_file, timeout=2.0)
+    pid_b = _read_pid(instance_b.pid_file, timeout=2.0)
+    isolation.record(pid_a)
+    isolation.record(pid_b)
+    assert pid_a is not None and pid_b is not None
+    assert pid_a != pid_b
+
+    stop_result = _run_script(STOP_SCRIPT, instance_a.env)
+
+    assert _wait_port_closed(port_a), (
+        f"instance A on port {port_a} is still listening after stop_server.ps1; "
+        f"output={stop_result.stdout!r}"
+    )
+    assert _wait_http_ok(port_b, timeout=10.0) is not None, (
+        "stopping instance A also stopped instance B; output="
+        f"{stop_result.stdout!r}"
+    )
+    assert not instance_a.pid_file.exists(), (
+        f"stop_server.ps1 did not remove A's per-instance pid file {instance_a.pid_file}"
+    )
+    assert instance_b.pid_file.exists(), (
+        f"stop_server.ps1 removed B's unrelated pid file {instance_b.pid_file}"
+    )
+    assert not LANE_PID_FILE.exists(), "stop_server.ps1 touched the shared lane-root server.pid"
+
+
+def test_stop_does_not_kill_foreign_listener(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+) -> None:
+    assert not LANE_PID_FILE.exists(), (
+        "precondition: lane-root server.pid exists; refusing to invoke stop_server.ps1 "
+        "where it could stop an unrelated process"
+    )
+    port = _free_port()
+    missing_pid_file = tmp_path / "never-created.pid"
+
+    foreign = subprocess.Popen(
+        [str(PYTHON), "-m", "http.server", str(port), "--bind", "127.0.0.1"],
+        cwd=str(tmp_path),
+        env=_clean_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        assert _wait_http_ok(port, path="/", timeout=30.0) is not None, (
+            "the foreign http.server listener did not come up"
+        )
+        assert foreign.poll() is None
+
+        stop_result = _run_script(
+            STOP_SCRIPT,
+            _proxy_env(tmp_path, port=port, pid_file=missing_pid_file),
+        )
+
+        try:
+            foreign.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+        assert foreign.poll() is None, (
+            "stop_server.ps1 killed a foreign listener that merely owned the configured port; "
+            f"output={stop_result.stdout!r}"
+        )
+        assert _wait_http_ok(port, path="/", timeout=5.0) is not None, (
+            "the foreign listener stopped answering after stop_server.ps1 ran"
+        )
+        assert not missing_pid_file.exists()
+        assert not LANE_PID_FILE.exists()
+    finally:
+        if foreign.poll() is None:
+            foreign.kill()
+            foreign.wait(timeout=10.0)
+
+
+def test_start_test_server_uses_test_runtime_pid_file(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+    env_localtest_placeholder: Path,
+) -> None:
+    port = _free_port()
+    expected_pid_file = TEST_RUNTIME / f"server-{port}.pid"
+    assert not expected_pid_file.exists(), f"precondition: stale test pid file {expected_pid_file} exists"
+
+    # ACADEMICAI_TEST_PORT is the advertised contract. ACADEMICAI_PROXY_PORT is a
+    # second free port the current script would inherit instead; observing the
+    # instance on ACADEMICAI_TEST_PORT therefore proves the test port is honoured
+    # rather than flushed through, and keeps the run off the live port.
+    proxy_port = _free_port((port,))
+    env = _proxy_env(tmp_path, port=proxy_port, test_port=port)
+    start_result = _run_script(START_TEST_SCRIPT, env, timeout=120.0)
+
+    try:
+        # Only per-instance pid files name PIDs of this test. The lane-root
+        # server.pid is never read as a PID source, not even on the failure path.
+        for pid_file in (expected_pid_file, TEST_RUNTIME / f"server-{proxy_port}.pid"):
+            if pid_file.exists():
+                isolation.record_file(pid_file, timeout=2.0)
+
+        assert start_result.returncode == 0, (
+            f"start_test_server.ps1 failed: rc={start_result.returncode} "
+            f"stdout={start_result.stdout!r} stderr={start_result.stderr!r}"
+        )
+        assert _wait_http_ok(port, timeout=HEALTH_TIMEOUT_S) is not None, (
+            f"start_test_server.ps1 instance on ACADEMICAI_TEST_PORT={port} did not answer 200 "
+            f"(ACADEMICAI_PROXY_PORT={proxy_port} answered: "
+            f"{_wait_http_ok(proxy_port, timeout=3.0) is not None}); "
+            f"stdout={start_result.stdout!r}. The test instance must honour ACADEMICAI_TEST_PORT."
+        )
+
+        assert expected_pid_file.exists(), (
+            f"start_test_server.ps1 did not create {expected_pid_file}; the test instance must honour "
+            f"ACADEMICAI_TEST_PORT and use its own .test-runtime pid file. "
+            f"lane-root server.pid exists: {LANE_PID_FILE.exists()}"
+        )
+        assert not LANE_PID_FILE.exists(), (
+            "start_test_server.ps1 wrote the lane-root server.pid; the test instance must not "
+            "touch the live PID file"
+        )
+        pid = _read_pid(expected_pid_file, timeout=2.0)
+        assert pid is not None, f"test pid file {expected_pid_file} does not contain a PID"
+        isolation.record(pid)
+
+        stop_result = _run_script(
+            STOP_SCRIPT,
+            _proxy_env(tmp_path, port=port, pid_file=expected_pid_file),
+        )
+
+        assert _wait_port_closed(port), (
+            f"scoped stop_server.ps1 did not stop the test instance on port {port}; "
+            f"output={stop_result.stdout!r}"
+        )
+        assert not expected_pid_file.exists(), (
+            "scoped stop_server.ps1 did not remove its own .test-runtime pid file"
+        )
+        assert not LANE_PID_FILE.exists(), "scoped stop_server.ps1 touched the lane-root server.pid"
+    finally:
+        # Failure-path leak guard: the two ports this test chose are the only
+        # additional PID source. A lane-root server.pid entry is still ignored.
+        for owner in _owning_pids(port) | _owning_pids(proxy_port):
+            isolation.record(owner)
+
+
+# ---------------------------------------------------------------------------
+# Fix-round regressions (review findings MAJOR 1/2, MINOR 3/4/5/6)
+# ---------------------------------------------------------------------------
+
+
+def _unresolvable_pid() -> Optional[int]:
+    """Return a live PID whose command line cannot be resolved (Windows PID 4)."""
+    if os.name != "nt":
+        return None
+    command = (
+        "(Get-CimInstance Win32_Process -Filter 'ProcessId = 4' "
+        "-ErrorAction SilentlyContinue).CommandLine"
+    )
+    completed = subprocess.run(
+        ["pwsh", "-NoProfile", "-Command", command],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    if completed.returncode == 0 and not (completed.stdout or "").strip():
+        return 4
+    return None
+
+
+def test_unresolvable_command_line_is_not_already_running(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+) -> None:
+    """MAJOR 1: a live PID with a null command line must not count as ours."""
+    unresolvable = _unresolvable_pid()
+    if unresolvable is None:
+        pytest.skip("no live PID with an unresolvable command line on this host")
+
+    port = _free_port()
+    pid_file = tmp_path / "instance-unresolvable.pid"
+    _write_pid_file(pid_file, unresolvable)
+    instance = ProxyInstance("unresolvable", port, pid_file, tmp_path)
+
+    try:
+        start_result = instance.start()
+        assert start_result == 0, (
+            f"start_server.ps1 refused to start over an unresolvable PID {unresolvable} "
+            f"(treated as already running): rc={start_result} output={instance.output!r}"
+        )
+        assert "laeuft bereits" not in instance.output.lower(), (
+            f"start_server.ps1 reported the instance as already running for a null command line: "
+            f"{instance.output!r}"
+        )
+        _assert_instance_healthy(instance, isolation)
+        recorded = _read_pid(pid_file, timeout=2.0)
+        assert recorded is not None and recorded != unresolvable, (
+            f"pid file {pid_file} was not replaced; it still holds the unresolvable PID {unresolvable}"
+        )
+    finally:
+        isolation.record_file(pid_file, timeout=0.5)
+
+
+def test_stop_does_not_kill_other_instance_listening_on_its_own_port(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+) -> None:
+    """MAJOR 2: instance A's pid file naming B's server PID must not stop B."""
+    port_a = _free_port()
+    port_b = _free_port((port_a,))
+
+    pid_file_a = tmp_path / "instance-a" / "server.pid"
+    pid_file_a.parent.mkdir(parents=True, exist_ok=True)
+    instance_b = ProxyInstance("B", port_b, tmp_path / "instance-b.pid", tmp_path)
+
+    try:
+        returncode_b = instance_b.start()
+        assert returncode_b == 0, f"start_server.ps1 for B failed: rc={returncode_b} output={instance_b.output!r}"
+        _assert_instance_healthy(instance_b, isolation)
+
+        pid_b = _read_pid(instance_b.pid_file, timeout=2.0)
+        isolation.record(pid_b)
+        assert pid_b is not None, "instance B did not record its PID"
+        assert pid_b in _owning_pids(port_b), (
+            f"precondition: recorded PID {pid_b} does not own the listener on B's port {port_b}"
+        )
+
+        # A's pid file names B's live repository server process.
+        _write_pid_file(pid_file_a, pid_b)
+
+        stop_result = _run_script(
+            STOP_SCRIPT,
+            _proxy_env(tmp_path, port=port_a, pid_file=pid_file_a),
+        )
+
+        assert _wait_http_ok(port_b, timeout=10.0) is not None, (
+            "stop_server.ps1 stopped instance B although B only listens on its own port "
+            f"{port_b} and A's port is {port_a}; output={stop_result.stdout!r}"
+        )
+        assert pid_b in _owning_pids(port_b), (
+            f"instance B (PID {pid_b}) is no longer the owner of its listener on port {port_b}"
+        )
+        assert pid_file_a.exists(), (
+            f"stop_server.ps1 removed {pid_file_a} although it refused/failed to stop PID {pid_b}"
+        )
+        assert _read_pid(pid_file_a) == pid_b, f"stop_server.ps1 rewrote {pid_file_a}"
+    finally:
+        isolation.record_file(instance_b.pid_file, timeout=0.5)
+
+
+def test_stop_keeps_pid_file_of_non_server_process(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+) -> None:
+    """MINOR 3: a refused stop must leave the foreign pid file untouched."""
+    port = _free_port()
+    pid_file = tmp_path / "foreign.pid"
+
+    foreign: Optional[subprocess.Popen[str]] = None
+    owner_pids: set[int] = set()
+    try:
+        foreign = _start_server_python(port, tmp_path)
+        assert foreign is not None, "the foreign python listener did not come up"
+        owner_pids = _owning_pids(port)
+        assert owner_pids, f"could not determine the owner of foreign listener on port {port}"
+
+        foreign_pid = sorted(owner_pids)[0]
+        isolation.record(foreign_pid)
+        _write_pid_file(pid_file, foreign_pid)
+
+        stop_result = _run_script(
+            STOP_SCRIPT,
+            _proxy_env(tmp_path, port=port, pid_file=pid_file),
+        )
+
+        assert pid_file.exists(), (
+            f"stop_server.ps1 removed {pid_file} even though it refused to stop foreign PID {foreign_pid}; "
+            f"output={stop_result.stdout!r}"
+        )
+        assert _read_pid(pid_file) == foreign_pid, f"stop_server.ps1 rewrote {pid_file}"
+        assert _wait_http_ok(port, path="/", timeout=5.0) is not None, (
+            "the foreign listener was stopped although it is not a repository server"
+        )
+    finally:
+        if pid_file.exists():
+            try:
+                pid_file.unlink()
+            except OSError:
+                pass
+        _kill_pids([foreign], owner_pids)
+
+
+def test_stop_refuses_foreign_listener_with_lookalike_server_py_argument(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+) -> None:
+    """MAJOR 2: ``<repo>\\server.py.bak`` in argv must not count as our server.
+
+    A real foreign listener owns a free port and carries the lookalike path as an
+    argument, so only the anchored path boundary decides. Loosening the regex to a
+    substring match makes ``stop_server.ps1`` kill this process.
+    """
+    port = _free_port()
+    pid_file = tmp_path / "lookalike.pid"
+    lookalike = LANE_ROOT / "server.py.bak"
+    assert not lookalike.exists(), f"precondition: {lookalike} exists"
+    assert not LANE_PID_FILE.exists(), (
+        "precondition: lane-root server.pid exists; refusing to invoke stop_server.ps1 "
+        "where it could stop an unrelated process"
+    )
+
+    listener_code = (
+        "import socket,time;"
+        f"s=socket.socket();s.bind(('127.0.0.1',{port}));s.listen(5);time.sleep(300)"
+    )
+    foreign = subprocess.Popen(
+        [str(PYTHON), "-c", listener_code, str(lookalike)],
+        cwd=str(tmp_path),
+        env=_clean_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    owner_pids: set[int] = set()
+    try:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline and not _port_open(port):
+            assert foreign.poll() is None, f"the lookalike listener exited early (rc={foreign.returncode})"
+            time.sleep(0.1)
+        assert _port_open(port), f"the lookalike listener never bound port {port}"
+        # ``.venv/Scripts/python.exe`` is a shim that hands the socket to a child
+        # interpreter; the real listener (and the PID the scripts would inspect)
+        # is the owner reported by Get-NetTCPConnection.
+        owner_pids = _owning_pids(port)
+        assert owner_pids, f"could not determine the owner of the lookalike listener on port {port}"
+        foreign_pid = sorted(owner_pids)[0]
+
+        _write_pid_file(pid_file, foreign_pid)
+
+        stop_result = _run_script(
+            STOP_SCRIPT,
+            _proxy_env(tmp_path, port=port, pid_file=pid_file),
+        )
+        combined = f"{stop_result.stdout}\n{stop_result.stderr}"
+        lower = combined.lower()
+
+        try:
+            foreign.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+        assert foreign.poll() is None, (
+            f"stop_server.ps1 killed the listener shim {foreign.pid} although its command line only "
+            f"contains the lookalike path {lookalike}; output={combined!r}"
+        )
+        assert foreign_pid in _owning_pids(port), (
+            f"stop_server.ps1 killed the lookalike listener PID {foreign_pid}, whose command line "
+            f"only contains {lookalike} instead of {LANE_ROOT / 'server.py'}; output={combined!r}"
+        )
+        assert "keinem server.py" in lower, (
+            f"stop_server.ps1 did not report the lookalike process as not being a repository "
+            f"server: output={combined!r}"
+        )
+        assert "es wird kein prozess beendet" in lower, (
+            f"stop_server.ps1 did not state that it stops nothing: output={combined!r}"
+        )
+        assert pid_file.exists(), (
+            f"stop_server.ps1 removed {pid_file} although it refused to stop PID {foreign_pid}"
+        )
+        assert _read_pid(pid_file) == foreign_pid, f"stop_server.ps1 rewrote {pid_file}"
+        assert _port_open(port), f"the lookalike listener on port {port} stopped listening"
+    finally:
+        _kill_pids([foreign], owner_pids)
+
+
+def test_start_replaces_pid_file_of_other_instance_and_serves_own_port(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+) -> None:
+    """MINOR 3: an own pid file naming *another* instance must not block the start."""
+    port_a = _free_port()
+    port_b = _free_port((port_a,))
+
+    pid_file_a = tmp_path / "instance-a.pid"
+    instance_a = ProxyInstance("A", port_a, pid_file_a, tmp_path)
+    instance_b = ProxyInstance("B", port_b, tmp_path / "instance-b.pid", tmp_path)
+
+    try:
+        returncode_b = instance_b.start()
+        assert returncode_b == 0, f"start_server.ps1 for B failed: rc={returncode_b} output={instance_b.output!r}"
+        _assert_instance_healthy(instance_b, isolation)
+        pid_b = _read_pid(instance_b.pid_file, timeout=2.0)
+        isolation.record(pid_b)
+        assert pid_b is not None, "instance B did not record its PID"
+        assert pid_b in _owning_pids(port_b), (
+            f"precondition: recorded PID {pid_b} does not own the listener on B's port {port_b}"
+        )
+
+        # A's own pid file names B, a live repository server on a different port.
+        _write_pid_file(pid_file_a, pid_b)
+
+        returncode_a = instance_a.start()
+        assert returncode_a == 0, (
+            f"start_server.ps1 for A refused to start with B's PID {pid_b} in A's pid file: "
+            f"rc={returncode_a} output={instance_a.output!r}"
+        )
+        assert "laeuft bereits" not in instance_a.output.lower(), (
+            f"start_server.ps1 reported A as already running because its pid file named B "
+            f"(PID {pid_b}, port {port_b}): output={instance_a.output!r}"
+        )
+        _assert_instance_healthy(instance_a, isolation)
+
+        pid_a = _read_pid(pid_file_a, timeout=2.0)
+        isolation.record(pid_a)
+        assert pid_a is not None, f"A's pid file {pid_file_a} does not contain a PID after start"
+        assert pid_a != pid_b, (
+            f"A's pid file still names B's PID {pid_b}; the start did not record its own instance"
+        )
+
+        assert _wait_http_ok(port_a, timeout=5.0) is not None, "instance A is not reachable on its own port"
+        assert _wait_http_ok(port_b, timeout=5.0) is not None, (
+            "starting A disturbed instance B"
+        )
+        assert LANE_PID_FILE.exists() is False, (
+            "start_server.ps1 wrote the lane-root server.pid while starting an isolated instance"
+        )
+    finally:
+        isolation.record_file(instance_a.pid_file, timeout=0.5)
+        isolation.record_file(instance_b.pid_file, timeout=0.5)
+
+
+def test_invalid_proxy_port_fails_closed(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+) -> None:
+    """MINOR 4: an invalid ACADEMICAI_PROXY_PORT must exit 1, never fall back."""
+    live_owners = _owning_pids(LIVE_PORT)
+    if not live_owners:
+        pytest.skip("live port 11435 has no listener; the pre-fix fallback could bind it during a red run")
+
+    pid_file = tmp_path / "invalid-port.pid"
+
+    for invalid in ("notaport", "0", "65536", "70000", "-7"):
+        env = _proxy_env(tmp_path, port=0, pid_file=pid_file)
+        env["ACADEMICAI_PROXY_PORT"] = invalid
+        result = _run_script(START_SCRIPT, env)
+        combined = f"{result.stdout}\n{result.stderr}"
+        assert result.returncode != 0, (
+            f"start_server.ps1 accepted ACADEMICAI_PROXY_PORT={invalid!r}: "
+            f"rc={result.returncode} output={combined!r}"
+        )
+        # The script's own rejection wording, independent of whether 11435 is
+        # occupied: rejection must be explicit, not a downstream bind failure.
+        assert "Ungueltiger ACADEMICAI_PROXY_PORT" in combined, (
+            f"start_server.ps1 did not reject ACADEMICAI_PROXY_PORT={invalid!r} with its own "
+            f"validation wording: output={combined!r}"
+        )
+        assert "1-65535" in combined, (
+            f"start_server.ps1 did not state the accepted port range 1-65535 for "
+            f"ACADEMICAI_PROXY_PORT={invalid!r}: output={combined!r}"
+        )
+        # The pre-fix behaviour silently used the live port and only failed because
+        # 11435 was occupied. Neither the fallback message nor the live port may appear.
+        assert "Verwende Default-Port" not in combined, (
+            f"start_server.ps1 fell back to a default port for ACADEMICAI_PROXY_PORT={invalid!r}: "
+            f"output={combined!r}"
+        )
+        assert str(LIVE_PORT) not in combined, (
+            f"start_server.ps1 fell back to the live port {LIVE_PORT} for the invalid value {invalid!r}: "
+            f"output={combined!r}"
+        )
+        assert not pid_file.exists(), (
+            f"start_server.ps1 wrote {pid_file} for the invalid port {invalid!r}"
+        )
+        assert not LANE_PID_FILE.exists(), (
+            f"start_server.ps1 wrote the lane-root server.pid for the invalid port {invalid!r}"
+        )
+
+    stop_env = {key: value for key, value in _clean_env().items()}
+    stop_env["ACADEMICAI_PROXY_PORT"] = "notaport"
+    stop_result = _run_script(STOP_SCRIPT, stop_env)
+    assert stop_result.returncode != 0, (
+        f"stop_server.ps1 accepted ACADEMICAI_PROXY_PORT='notaport': rc={stop_result.returncode} "
+        f"output={stop_result.stdout!r}"
+    )
+
+
+def test_invalid_test_port_fails_closed(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+    env_localtest_placeholder: Path,
+) -> None:
+    """MAJOR 1: a bad ACADEMICAI_TEST_PORT (incl. the live port) must be rejected.
+
+    The assertions are on the script's own rejection wording, so they hold
+    regardless of whether anything listens on ``11435``: the live port is never
+    bound by this test, only named as a value the script must refuse.
+    """
+    baseline = set(TEST_RUNTIME.glob("server-*.pid")) if TEST_RUNTIME.exists() else set()
+    free_proxy_port = _free_port()
+    live_pid_file = TEST_RUNTIME / f"server-{LIVE_PORT}.pid"
+    assert not live_pid_file.exists(), f"precondition: stale test pid file {live_pid_file} exists"
+    try:
+        for invalid in ("notaport", "0", "65536", "70000", "-7", str(LIVE_PORT)):
+            env = _proxy_env(tmp_path, port=free_proxy_port, test_port=0)
+            env["ACADEMICAI_TEST_PORT"] = invalid
+            result = _run_script(START_TEST_SCRIPT, env, timeout=120.0)
+            combined = f"{result.stdout}\n{result.stderr}"
+            lower = combined.lower()
+
+            assert result.returncode != 0, (
+                f"start_test_server.ps1 accepted ACADEMICAI_TEST_PORT={invalid!r}: "
+                f"rc={result.returncode} output={combined!r}"
+            )
+            # No fallback may reach the start path at all: neither the success
+            # banner nor the "port already in use" message may appear. The latter
+            # is exactly what a fallback to the occupied live port would print.
+            assert "starte academicai proxy" not in lower, (
+                f"start_test_server.ps1 entered the start path for ACADEMICAI_TEST_PORT={invalid!r}: "
+                f"output={combined!r}"
+            )
+            assert "bereits belegt" not in lower, (
+                f"start_test_server.ps1 fell back to an occupied default port for "
+                f"ACADEMICAI_TEST_PORT={invalid!r}: output={combined!r}"
+            )
+
+            if invalid == str(LIVE_PORT):
+                # The live port is rejected explicitly, independent of who owns it.
+                assert "live-port" in lower, (
+                    f"start_test_server.ps1 did not name the live port as the reason for rejecting "
+                    f"ACADEMICAI_TEST_PORT={LIVE_PORT}: output={combined!r}"
+                )
+                assert "gesperrt" in lower, (
+                    f"start_test_server.ps1 did not report the live port as blocked for "
+                    f"ACADEMICAI_TEST_PORT={LIVE_PORT}: output={combined!r}"
+                )
+            else:
+                assert "ungueltiger academicai_test_port" in lower, (
+                    f"start_test_server.ps1 did not reject ACADEMICAI_TEST_PORT={invalid!r} as invalid: "
+                    f"output={combined!r}"
+                )
+                assert "1-65535" in combined, (
+                    f"start_test_server.ps1 did not state the accepted port range for "
+                    f"ACADEMICAI_TEST_PORT={invalid!r}: output={combined!r}"
+                )
+            assert str(LIVE_PORT) not in combined or invalid == str(LIVE_PORT), (
+                f"start_test_server.ps1 mentioned the live port {LIVE_PORT} for the invalid value "
+                f"{invalid!r}: output={combined!r}"
+            )
+
+            assert not live_pid_file.exists(), (
+                f"start_test_server.ps1 wrote {live_pid_file} for ACADEMICAI_TEST_PORT={invalid!r}"
+            )
+            assert not (TEST_RUNTIME / f"server-{free_proxy_port}.pid").exists(), (
+                f"start_test_server.ps1 honoured ACADEMICAI_PROXY_PORT={free_proxy_port} although "
+                f"ACADEMICAI_TEST_PORT={invalid!r} is invalid: output={combined!r}"
+            )
+            assert not LANE_PID_FILE.exists(), (
+                f"start_test_server.ps1 wrote the lane-root server.pid for TEST_PORT={invalid!r}"
+            )
+            # A pre-fix fallback to 11436 leaves a real instance behind; reap only
+            # PID files this test created so the next iteration stays meaningful.
+            _reap_new_test_runtime(baseline, isolation)
+    finally:
+        _reap_new_test_runtime(baseline, isolation)
+
+
+def _reap_new_test_runtime(baseline: set[Path], isolation: IsolationCleanup) -> None:
+    if not TEST_RUNTIME.exists():
+        return
+    for pid_file in TEST_RUNTIME.glob("server-*.pid"):
+        if pid_file in baseline:
+            continue
+        pid = _read_pid(pid_file, timeout=1.0)
+        isolation.record(pid)
+        if pid is not None:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+        try:
+            pid_file.unlink()
+        except OSError:
+            pass
+
+
+def test_lifecycle_scripts_default_to_live_port_and_lane_pid_file() -> None:
+    """MINOR 4/5: static defaults must stay 11435/server.pid when unset."""
+    start_text = START_SCRIPT.read_text(encoding="utf-8")
+    stop_text = STOP_SCRIPT.read_text(encoding="utf-8")
+
+    for name, text in (("start_server.ps1", start_text), ("stop_server.ps1", stop_text)):
+        assert re.search(r"\$port\s*=\s*11435\b", text), (
+            f"{name} no longer defaults ACADEMICAI_PROXY_PORT to 11435"
+        )
+        assert re.search(r'Join-Path\s+\$repoRoot\s+"server\.pid"', text), (
+            f"{name} no longer defaults ACADEMICAI_PID_FILE to server.pid in the repo root"
+        )
+
+    assert re.search(r"\$testPort\s*=\s*11436\b", START_TEST_SCRIPT.read_text(encoding="utf-8")), (
+        "start_test_server.ps1 no longer defaults ACADEMICAI_TEST_PORT to 11436"
+    )
+
+
+def test_start_fails_without_a_listener_owned_by_server_py(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+) -> None:
+    """MINOR 5: a start that never binds must not report success."""
+    port = _free_port()
+    pid_file = tmp_path / "never-binds.pid"
+
+    env = _proxy_env(tmp_path, port=port, pid_file=pid_file)
+    # A structurally broken key makes server.py exit during config validation,
+    # so nothing can bind the port and no repository server process exists.
+    env["ACADEMICAI_PROXY_API_KEY"] = "changeme"
+
+    result = _run_script(START_SCRIPT, env, timeout=120.0)
+
+    try:
+        assert result.returncode != 0, (
+            f"start_server.ps1 reported success although no server.py ever bound port {port}: "
+            f"rc={result.returncode} output={result.stdout!r}"
+        )
+        assert not pid_file.exists(), (
+            f"start_server.ps1 wrote {pid_file} although no listener was established"
+        )
+    finally:
+        if pid_file.exists():
+            isolation.record_file(pid_file, timeout=0.5)
+
+
+def test_start_ignores_command_line_suffix_after_server_py(
+    tmp_path: Path,
+    isolation: IsolationCleanup,
+) -> None:
+    """MINOR 6: ``<repo>\\server.py.bak`` must not match the repo's ``server.py``.
+
+    The lookalike is a real listener that owns the test port, so the
+    port-ownership gate alone would already reject it. Writing its owner PID into
+    A's own pid file forces the command-line decision first: only the anchored
+    path boundary keeps ``start_server.ps1`` from reporting "laeuft bereits" and
+    returning 0. With a loosened (substring) match the start would instead
+    succeed and this test fails.
+    """
+    port = _free_port()
+    pid_file = tmp_path / "instance-suffix.pid"
+    lookalike = LANE_ROOT / "server.py.bak"
+    assert not lookalike.exists(), f"precondition: {lookalike} exists"
+    assert not LANE_PID_FILE.exists(), "precondition: lane-root server.pid exists"
+
+    listener_code = (
+        "import socket,time;"
+        f"s=socket.socket();s.bind(('127.0.0.1',{port}));s.listen(5);time.sleep(300)"
+    )
+    foreign = subprocess.Popen(
+        [str(PYTHON), "-c", listener_code, str(lookalike)],
+        cwd=str(tmp_path),
+        env=_clean_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    owner_pids: set[int] = set()
+    instance = ProxyInstance("suffix", port, pid_file, tmp_path)
+    try:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline and not _port_open(port):
+            assert foreign.poll() is None, f"the lookalike listener exited early (rc={foreign.returncode})"
+            time.sleep(0.1)
+        assert _port_open(port), f"the lookalike listener never bound port {port}"
+        # The venv python may hand the socket to a child interpreter; the real
+        # owner reported by Get-NetTCPConnection is what the scripts inspect.
+        owner_pids = _owning_pids(port)
+        assert owner_pids, f"could not determine the owner of the lookalike listener on port {port}"
+        foreign_pid = sorted(owner_pids)[0]
+
+        identity = _process_identity(foreign_pid)
+        assert identity is not None, (
+            f"precondition: the lookalike listener PID {foreign_pid} has no resolvable identity; "
+            "start_server.ps1 could not compare its command line"
+        )
+        name, command_line = identity
+        assert name.lower().startswith("py"), (
+            f"precondition: the lookalike listener PID {foreign_pid} runs as {name!r}, so "
+            "start_server.ps1 rejects it before the path check and this test proves nothing"
+        )
+        assert str(lookalike) in command_line, (
+            f"precondition: the lookalike listener PID {foreign_pid} has no {lookalike} in its "
+            f"command line: {command_line!r}"
+        )
+
+        _write_pid_file(pid_file, foreign_pid)
+
+        start_result = instance.start()
+        lower = instance.output.lower()
+
+        assert "laeuft bereits" not in lower, (
+            f"start_server.ps1 matched the lookalike command line {lookalike} as the repository "
+            f"server and reported A as already running: rc={start_result} output={instance.output!r}"
+        )
+        assert "keinem server.py" in lower, (
+            f"start_server.ps1 did not classify the lookalike PID {foreign_pid} as not being a "
+            f"repository server: rc={start_result} output={instance.output!r}"
+        )
+        assert start_result == 1, (
+            f"start_server.ps1 did not fail closed with rc=1 although the foreign lookalike "
+            f"listener owns port {port}: rc={start_result} output={instance.output!r}"
+        )
+        assert "bereits belegt" in lower, (
+            f"start_server.ps1 did not report port {port} as already in use: "
+            f"output={instance.output!r}"
+        )
+        assert foreign.poll() is None, "start_server.ps1 killed the lookalike listener shim"
+        assert foreign_pid in _owning_pids(port), (
+            f"the lookalike listener PID {foreign_pid} no longer owns port {port}"
+        )
+        assert _port_open(port), f"the lookalike listener on port {port} stopped listening"
+    finally:
+        _kill_pids([foreign], owner_pids)
+
+
+def test_stop_removes_pid_file_only_after_rechecking_its_content() -> None:
+    """MINOR 3: removal must be guarded by re-reading the stopped PID."""
+    stop_text = STOP_SCRIPT.read_text(encoding="utf-8")
+    removal_index = stop_text.find("Remove-Item -LiteralPath $pidFile")
+    assert removal_index >= 0, "stop_server.ps1 no longer removes the pid file at all"
+
+    before_removal = stop_text[:removal_index]
+    assert "$currentRaw" in before_removal, (
+        "stop_server.ps1 removes the pid file without re-reading it after the kill"
+    )
+    assert re.search(r"\$currentRaw[^\n]*\$targetPid|\[int\]\$currentRaw\s*-eq\s*\$targetPid", before_removal), (
+        "stop_server.ps1 does not compare the re-read pid file content with the stopped PID"
+    )
+
+
+def test_test_runtime_directory_is_gitignored() -> None:
+    """The runtime directory of isolated test instances stays out of git."""
+    probe = TEST_RUNTIME / "server-1.pid"
+    completed = subprocess.run(
+        ["git", "check-ignore", "--quiet", str(probe)],
+        cwd=str(LANE_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, (
+        f"{probe} is not gitignored (git check-ignore rc={completed.returncode}); "
+        f"stdout={completed.stdout!r} stderr={completed.stderr!r}"
+    )
+
+
+def test_unknown_lane_pid_file_entry_is_left_untouched() -> None:
+    """MINOR 4: cleanup must not treat an unrecorded lane-root PID as its own."""
+    assert not LANE_PID_FILE.exists(), "precondition: lane-root server.pid exists"
+    port = _free_port()
+    # A live listener the cleanup bookkeeping never recorded. Writing its PID into
+    # the lane-root file must not make cleanup kill it or delete the file.
+    stranger = subprocess.Popen(
+        [str(PYTHON), "-m", "http.server", str(port), "--bind", "127.0.0.1"],
+        cwd=str(LANE_ROOT),
+        env=_clean_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    owner_pids: set[int] = set()
+    cleanup = IsolationCleanup()
+    try:
+        assert _wait_http_ok(port, path="/", timeout=30.0) is not None, "the stranger listener did not come up"
+        owner_pids = _owning_pids(port)
+        assert owner_pids, f"could not determine the owner of the stranger listener on port {port}"
+        LANE_PID_FILE.write_text(f"{stranger.pid}\n", encoding="utf-8")
+
+        cleanup.kill_all()
+
+        try:
+            stranger.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            pass
+        assert stranger.poll() is None, (
+            f"cleanup killed PID {stranger.pid} only because the lane-root server.pid named it, "
+            "although no test recorded that PID"
+        )
+        assert owner_pids <= _owning_pids(port), (
+            f"cleanup killed the unrecorded listener {sorted(owner_pids)} on port {port}"
+        )
+        assert LANE_PID_FILE.exists(), (
+            "cleanup removed the lane-root server.pid although its PID was never recorded by a test"
+        )
+        assert _lane_pid_file_pid() == stranger.pid, "cleanup rewrote the unowned lane-root server.pid"
+    finally:
+        try:
+            LANE_PID_FILE.unlink()
+        except OSError:
+            pass
+        _kill_pids([stranger], owner_pids)
+

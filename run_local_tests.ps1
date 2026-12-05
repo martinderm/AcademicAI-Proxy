@@ -3,6 +3,8 @@ param(
     [string]$Mode = 'offline'
 )
 
+# Die Env-Helfer werden ausschliesslich im E2E-Zweig aufgerufen. Der Offline-Lauf
+# braucht weder .env noch .env.localtest und keine Backend-Zugangsdaten.
 function Import-EnvFile {
     param([string]$Path)
     if (-not (Test-Path $Path)) {
@@ -53,65 +55,67 @@ function Import-BackendCredsFromEnvFile {
 
 $python = "$PSScriptRoot\.venv\Scripts\python.exe"
 if (-not (Test-Path $python)) {
-    $python = "c:/Users/dagobert-ai/.openclaw/.venv/Scripts/python.exe"
-}
-if (-not (Test-Path $python)) {
     $python = "py"
 }
 
-$envFile = "$PSScriptRoot\.env.localtest"
-Import-EnvFile -Path $envFile
-
-# Backend-Credentials optional aus .env nachladen, wenn sie lokaltest-seitig fehlen.
-$backendMissing = (-not $env:ACADEMICAI_BASE_URL) -or (-not $env:ACADEMICAI_CLIENT_ID) -or (-not $env:ACADEMICAI_CLIENT_SECRET)
-if ($backendMissing) {
-    Import-BackendCredsFromEnvFile -Path "$PSScriptRoot\.env"
-}
-
-$offlineTests = @(
-    'tests/test_characterization_endpoints.py',
-    'tests/test_post_tool_guard.py',
-    'tests/test_hardening_security_runtime.py',
-    'tests/test_humanization_flow.py',
-    'tests/test_config.py',
-    'tests/test_request_guards.py',
-    'tests/test_tool_emulation_unit.py',
-    'tests/test_cost_monitoring_unit.py',
-    'tests/test_cost_calculation_unit.py',
-    'tests/test_opencode_costs_unit.py',
-    'tests/test_local_cost_tracker_unit.py',
-    'tests/test_cost_headers.py',
-    'tests/test_runtime_unit.py',
-    'tests/test_logging_config_unit.py',
-    'tests/test_app_unit.py',
-    'tests/test_responses_api.py'
-)
-
-
-
-
-
 if ($Mode -in @('offline', 'all')) {
-    & $python -m pytest -q @offlineTests
+    Write-Host "Offline-Suite: pytest -m 'not e2e' (ohne Backend-Zugangsdaten, ohne Serverstart)."
+    & $python -m pytest -q -m "not e2e"
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
 }
 
 if ($Mode -in @('e2e', 'all')) {
+    # Backend-Zugangsdaten nur hier: Prozess-Env gewinnt, dann .env.localtest, dann .env.
+    $envFile = "$PSScriptRoot\.env.localtest"
+    Import-EnvFile -Path $envFile
+
+    $backendMissing = (-not $env:ACADEMICAI_BASE_URL) -or (-not $env:ACADEMICAI_CLIENT_ID) -or (-not $env:ACADEMICAI_CLIENT_SECRET)
+    if ($backendMissing) {
+        Import-BackendCredsFromEnvFile -Path "$PSScriptRoot\.env"
+    }
+
     if (-not $env:ACADEMICAI_BASE_URL -or -not $env:ACADEMICAI_CLIENT_ID -or -not $env:ACADEMICAI_CLIENT_SECRET) {
-        Write-Host "E2E-Modus braucht ACADEMICAI_BASE_URL, ACADEMICAI_CLIENT_ID und ACADEMICAI_CLIENT_SECRET in .env.localtest oder .env."
+        Write-Host "E2E-Modus braucht ACADEMICAI_BASE_URL, ACADEMICAI_CLIENT_ID und ACADEMICAI_CLIENT_SECRET in der Umgebung, .env.localtest oder .env."
         exit 1
     }
+
+    $testPort = 11436
+    if ($env:ACADEMICAI_TEST_PORT) {
+        $parsedPort = 0
+        if (-not ([int]::TryParse($env:ACADEMICAI_TEST_PORT, [ref]$parsedPort)) -or $parsedPort -le 0 -or $parsedPort -ge 65536) {
+            [Console]::Error.WriteLine("Ungueltiger ACADEMICAI_TEST_PORT. Erwartet wird eine Portnummer 1-65535. E2E-Lauf abgebrochen.")
+            exit 1
+        }
+        if ($parsedPort -eq 11435) {
+            [Console]::Error.WriteLine("ACADEMICAI_TEST_PORT=11435 ist der Live-Port und fuer Testinstanzen gesperrt. E2E-Lauf abgebrochen.")
+            exit 1
+        }
+        $testPort = $parsedPort
+    }
+
+    # Damit tests/_local_env.BASE und die gestartete Instanz denselben Port nutzen.
+    if (-not $env:ACADEMICAI_TEST_BASE_URL) {
+        $env:ACADEMICAI_TEST_BASE_URL = "http://127.0.0.1:$testPort"
+    }
+
+    $env:ACADEMICAI_TEST_PORT = "$testPort"
     & "$PSScriptRoot\start_test_server.ps1"
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
+
     try {
         & $python -m pytest -q -m e2e
-        exit $LASTEXITCODE
+        $testExitCode = $LASTEXITCODE
     }
     finally {
+        # Nur die eigene Instanz beenden: eigener Port, eigene PID-Datei.
+        $env:ACADEMICAI_PROXY_PORT = "$testPort"
+        $env:ACADEMICAI_PID_FILE = "$PSScriptRoot\.test-runtime\server-$testPort.pid"
         & "$PSScriptRoot\stop_server.ps1" | Out-Null
     }
+
+    exit $testExitCode
 }

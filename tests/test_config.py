@@ -1,15 +1,17 @@
 """
 Unit tests for academicai.config module and server backward compatibility.
 Validates:
-- Default values when no environment variables are set
+- Default values when no environment variables are set (API_KEY has no implicit default)
 - Custom environment variables override defaults
 - Safe import: importing academicai.config or server without env vars does not crash
 - _validate_proxy_api_key rejects insecure/placeholder/short keys and succeeds on valid keys
-- validate_config triggers explicit validation
+- validate_config triggers explicit validation and requires an explicit API key
+- server.py refuses to start without an explicitly configured proxy key (fail-closed)
 - server.py re-exports configuration constants for backward compatibility
 """
 
 import os
+import socket
 import subprocess
 import sys
 import pytest
@@ -30,7 +32,7 @@ def test_default_values_when_no_env_vars():
     settings = Settings.from_env({})
 
     assert settings.PORT == 11435
-    assert settings.API_KEY == "test-proxy-key-123456"
+    assert settings.API_KEY == ""
     assert settings.BASE_URL == "https://academic-ai.boku.ac.at/api/v1"
     assert settings.HEALTH_CHECK_BACKEND is True
     assert settings.ENABLE_COST_MONITORING is True
@@ -130,17 +132,18 @@ def test_safe_import_without_env_vars(tmp_path):
     assert result.returncode == 0, f"Import crashed with insecure key: {result.stderr}"
 
     # Test 2: In an isolated directory without a .env file, when no ACADEMICAI_ env vars exist,
-    # importing academicai.config and server must NOT crash and must use defaults.
+    # importing academicai.config and server must NOT crash and must expose the empty
+    # API_KEY default (R3.1); validation only happens on start or via validate_config().
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith("ACADEMICAI_")}
     clean_env["PYTHONPATH"] = repo_root
 
     code_defaults = (
         "import academicai.config as config\n"
         "assert config.PORT == 11435\n"
-        "assert config.API_KEY == 'test-proxy-key-123456'\n"
+        "assert config.API_KEY == ''\n"
         "import server\n"
         "assert server.PORT == 11435\n"
-        "assert server.API_KEY == 'test-proxy-key-123456'\n"
+        "assert server.API_KEY == ''\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", code_defaults],
@@ -199,6 +202,65 @@ def test_validate_config_explicit_execution():
     short_settings = Settings.from_env({"ACADEMICAI_PROXY_API_KEY": "short-key"})
     with pytest.raises(RuntimeError, match="too short"):
         validate_config(short_settings)
+
+
+def test_validate_config_requires_explicit_api_key():
+    """Validates that a missing proxy key has no implicit default and fails validation (R3)."""
+    settings = Settings.from_env({})
+    assert settings.API_KEY == ""
+    with pytest.raises(RuntimeError, match="required|must not be empty"):
+        validate_config(settings)
+
+
+def _free_tcp_port() -> int:
+    """Returns a currently free localhost TCP port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_server_refuses_start_without_proxy_key(tmp_path):
+    """Validates that `python server.py` without a usable key exits non-zero before binding (R3.2)."""
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    port = _free_tcp_port()
+
+    # Explicit empty value: load_dotenv() does not override existing keys, so a repository
+    # .env cannot provide a key here and the start runs without a usable proxy key.
+    env = {
+        **os.environ,
+        "ACADEMICAI_PROXY_API_KEY": "",
+        "ACADEMICAI_PROXY_PORT": str(port),
+        "ACADEMICAI_HEALTH_CHECK_BACKEND": "false",
+        "PYTHONPATH": repo_root,
+    }
+
+    # cwd is the isolated tmp_path so load_dotenv() cannot pick up the repository's .env.
+    proc = subprocess.Popen(
+        [sys.executable, os.path.join(repo_root, "server.py")],
+        cwd=str(tmp_path),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        stdout, stderr = proc.communicate()
+
+    assert not timed_out, "server.py kept running instead of failing closed without a proxy key"
+    assert proc.returncode != 0, f"server.py exited 0 without a proxy key: {stdout}{stderr}"
+
+    combined = f"{stdout}\n{stderr}"
+    assert "ACADEMICAI_PROXY_API_KEY" in combined, combined
+    assert "required" in combined.lower(), combined
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1.0)
+        assert probe.connect_ex(("127.0.0.1", port)) != 0, "server bound the port without a key"
 
 
 def test_server_backward_compatibility_reexports():

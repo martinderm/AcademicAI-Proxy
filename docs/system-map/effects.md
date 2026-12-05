@@ -23,9 +23,21 @@
   - Gesteuert über Umgebungsvariable `ACADEMICAI_PROXY_PORT`.
 - **E2E-Test-Port & Test-Fallback:** `127.0.0.1:11436`
   - Strikt getrennt, damit Tests den produktiven Agentenbetrieb nicht unterbrechen. `tests/_local_env.py` nutzt `11436` als Default-Fallback (`ACADEMICAI_TEST_BASE_URL`), wodurch versehentliche Zugriffe auf die Live-Instanz auf Port `11435` bei ungesetzten Env-Variablen ausgeschlossen sind.
-- **Prozess-Steuerung (`server.pid`):**
-  - Beim Start via [`start_server.ps1`](../../start_server.ps1) wird die Prozess-ID in `server.pid` hinterlegt.
-  - [`stop_server.ps1`](../../stop_server.ps1) liest `server.pid` und beendet den Dienst sauber (`Stop-Process`).
+- **Test-Runner-Modi ([`run_local_tests.ps1`](../../run_local_tests.ps1)):**
+  - `-Mode offline` (Default) startet keinen Server und liest weder `.env` noch `.env.localtest`; es laufen ausschließlich die `not e2e`-markierten Tests über die bestehende `tests/`-Discovery.
+  - `-Mode e2e` startet eine eigene Instanz über [`start_test_server.ps1`](../../start_test_server.ps1) auf `ACADEMICAI_TEST_PORT` (Default `11436`) mit PID-Datei `.test-runtime/server-<port>.pid`, setzt `ACADEMICAI_TEST_BASE_URL` auf denselben Port und beendet sie im `finally` über [`stop_server.ps1`](../../stop_server.ps1) mit passendem `ACADEMICAI_PROXY_PORT`/`ACADEMICAI_PID_FILE`. Ein laufender Live-Dienst oder eine fremde Testinstanz wird dabei nicht berührt.
+- **Instanzbindung von Port und PID-Datei:**
+  - Jede Instanz liest ihren Port aus `ACADEMICAI_PROXY_PORT` (Default `11435`) und ihre PID-Datei aus `ACADEMICAI_PID_FILE` (Default `server.pid` im Repo-Wurzelverzeichnis). Ohne die Variablen bleibt der Live-Pfad unverändert.
+  - Ein gesetzter, aber ungültiger Port bricht fail-closed ab (Exit 1, keine PID-Datei, kein Fallback auf `11435`); das gilt für `ACADEMICAI_PROXY_PORT` in Start und Stop sowie für `ACADEMICAI_TEST_PORT` im Teststart. `ACADEMICAI_TEST_PORT=11435` (Live-Port) wird explizit abgelehnt.
+  - Der Teststart ([`start_test_server.ps1`](../../start_test_server.ps1)) setzt beides selbst: Port aus `ACADEMICAI_TEST_PORT` (Default `11436`) und PID-Datei `.test-runtime/server-<port>.pid`. Er liest und schreibt die Live-PID-Datei `server.pid` nie, sodass mehrere Testinstanzen parallel laufen können.
+  - Eine stale, fremde oder unlesbare PID-Datei der eigenen Instanz wird beim Start ersetzt. „Läuft bereits“ gilt nur, wenn die PID der eigenen PID-Datei lebt, zu einem `server.py` **dieses** Repositorys gehört **und** den Listen-Socket auf dem Instanz-Port besitzt; geprüft wird über `Get-NetTCPConnection -LocalPort <port> -State Listen` und dessen Ausgabeeigenschaft `OwningProcess`. Eine unauflösbare Kommandozeile gilt nie als unsere Instanz; die PID-Datei einer anderen Instanz blockiert keinen Start.
+  - Der Start meldet nur Erfolg, wenn danach ein `server.py` dieses Repositorys den Listener auf dem Port besitzt. Ohne diesen Nachweis endet er mit Exit 1 und schreibt keine PID-Datei.
+  - Bei eigener PID-Datei (`ACADEMICAI_PID_FILE`) schreibt die Instanz ihre Konsolenausgabe in `<pid-datei>.console.log` neben der PID-Datei; der Live-Default bleibt `console.log` im Repo-Wurzelverzeichnis. So blockieren parallele Instanzen einander nicht.
+- **Prozess-Steuerung (`server.pid` / `ACADEMICAI_PID_FILE`):**
+  - Beim Start via [`start_server.ps1`](../../start_server.ps1) wird die Prozess-ID in die konfigurierte PID-Datei geschrieben (Standard: `server.pid`).
+  - [`stop_server.ps1`](../../stop_server.ps1) liest ausschließlich diese PID-Datei und beendet den Prozess nur, wenn die PID lebt, ihre Kommandozeile auf `server.py` dieses Repositorys zeigt (Identitätsprüfung) und sie den Listener auf dem Instanz-Port besitzt. Die Kommandozeilenprüfung ist pfadverankert (Start-/Trennergrenze vor und Trennergrenze nach dem Pfad), damit etwa `server.py.bak` nicht als `server.py` gilt.
+  - Die PID-Datei wird nur entfernt, wenn sie nach dem Stoppen noch immer die gestoppte PID nennt; eine zwischenzeitlich ersetzte Datei bleibt erhalten.
+  - Fehlt die PID-Datei oder passt ihr Eintrag nicht zur Instanz, passiert nichts: es gibt keinen Port-Owner-Fallback und ein fremder Listener auf dem konfigurierten Port wird nie beendet.
 
 ---
 
@@ -34,7 +46,8 @@
 | Datei / Pfad | Auslöser | Verhalten |
 | :--- | :--- | :--- |
 | `server.log` | Jeder HTTP-Request | Tägliche Log-Rotation; automatische Bereinigung von Logs älter als 30 Tage. |
-| `server.pid` | Start / Stop | Speichert die PID des laufenden Uvicorn-Prozesses. |
+| `server.pid` | Start / Stop | Speichert die PID des laufenden Uvicorn-Prozesses. Bei gesetztem `ACADEMICAI_PID_FILE` wird stattdessen diese Datei verwendet. |
+| `.test-runtime/server-<port>.pid` | Teststart (`start_test_server.ps1`) | PID-Datei je Testinstanz; von Git ausgeschlossen, damit Testläufe die Live-PID-Datei nicht berühren. |
 | `data/local_cost_cache.json` | Nach jedem LLM-Request | Atomares Schreiben (`tempfile` + `os.replace` mit Windows-Retry) lokaler Kosten-Aggregate und des Request-Ringpuffers. |
 | `data/cost_cache.json` | Polling der AcademicAI Cost-API | Atomares Schreiben des Upstream-Kosten-Snapshots (falls Berechtigung vorhanden). |
 | Globale opencode-Config (Auflösung: `ACADEMICAI_OPENCODE_CONFIG_FILE` > `XDG_CONFIG_HOME/opencode/opencode.json` > `~/.config/opencode/opencode.json`) | Proxy-Startup (Lifespan `run_opencode_config_sync`) und CLI `python -m academicai.opencode_config_sync --config <pfad>` | Atomares, idempotentes Schreiben (`tempfile` + `fsync` + `os.replace` mit Windows-Retry): setzt `provider.academicai.models.<id>.cost` aus dem lokalen Katalog und entfernt den toten Plugin-Eintrag. Bei fehlender/unlesbarer/unparsbarer Datei oder fehlendem Anbieter-Block **kein Write**, nur eine strukturierte Warnung (`event: opencode_config_sync`). |

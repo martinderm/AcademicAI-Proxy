@@ -1,25 +1,43 @@
 # AcademicAI Proxy - lokaler Teststart mit isolierten Defaults.
+#
+# Jede Testinstanz bekommt einen eigenen Port und eine eigene PID-Datei:
+#   ACADEMICAI_TEST_PORT  Port der Testinstanz (Default: 11436); ungueltige Werte und
+#                         der Live-Port 11435 brechen ab
+#   PID-Datei             .test-runtime/server-<port>.pid
+#
+# Die Live-PID-Datei server.pid im Repo-Wurzelverzeichnis wird nie gelesen oder
+# geschrieben. Ein explizit gesetzter ACADEMICAI_PROXY_API_KEY aus der Umgebung
+# gewinnt gegen den Wert aus .env.localtest; alle uebrigen Schluessel behalten
+# das bisherige Verhalten (Datei ueberschreibt geerbte Umgebung).
 
 function Import-EnvFile {
-    param([string]$Path)
-    if (-not (Test-Path $Path)) {
+    param(
+        [string]$Path,
+        [string[]]$PreserveExisting = @()
+    )
+    if (-not (Test-Path -LiteralPath $Path)) {
         return
     }
 
-    Get-Content $Path | ForEach-Object {
+    Get-Content -LiteralPath $Path | ForEach-Object {
         if ($_ -match '^\s*#' -or $_ -match '^\s*$') {
             return
         }
         $parts = $_ -split '=', 2
         if ($parts.Count -eq 2) {
-            [System.Environment]::SetEnvironmentVariable($parts[0].Trim(), $parts[1].Trim(), 'Process')
+            $key = $parts[0].Trim()
+            $value = $parts[1].Trim()
+            if ($PreserveExisting -contains $key -and [System.Environment]::GetEnvironmentVariable($key, 'Process')) {
+                return
+            }
+            [System.Environment]::SetEnvironmentVariable($key, $value, 'Process')
         }
     }
 }
 
 function Import-BackendCredsFromEnvFile {
     param([string]$Path)
-    if (-not (Test-Path $Path)) {
+    if (-not (Test-Path -LiteralPath $Path)) {
         return
     }
 
@@ -29,7 +47,7 @@ function Import-BackendCredsFromEnvFile {
         "ACADEMICAI_CLIENT_SECRET" = $true
     }
 
-    Get-Content $Path | ForEach-Object {
+    Get-Content -LiteralPath $Path | ForEach-Object {
         if ($_ -match '^\s*#' -or $_ -match '^\s*$') {
             return
         }
@@ -48,17 +66,41 @@ function Import-BackendCredsFromEnvFile {
     }
 }
 
-$envFile = "$PSScriptRoot\.env.localtest"
-if (-not (Test-Path $envFile)) {
+$envFile = Join-Path $PSScriptRoot ".env.localtest"
+if (-not (Test-Path -LiteralPath $envFile)) {
     Write-Host ".env.localtest fehlt. Bitte .env.localtest.example kopieren und anpassen."
     exit 1
 }
 
-Import-EnvFile -Path $envFile
+Import-EnvFile -Path $envFile -PreserveExisting @("ACADEMICAI_PROXY_API_KEY")
 
 $backendMissing = (-not $env:ACADEMICAI_BASE_URL) -or (-not $env:ACADEMICAI_CLIENT_ID) -or (-not $env:ACADEMICAI_CLIENT_SECRET)
 if ($backendMissing) {
-    Import-BackendCredsFromEnvFile -Path "$PSScriptRoot\.env"
+    Import-BackendCredsFromEnvFile -Path (Join-Path $PSScriptRoot ".env")
 }
 
-& "$PSScriptRoot\start_server.ps1"
+$testPort = 11436
+if ($env:ACADEMICAI_TEST_PORT) {
+    $parsedPort = 0
+    if (-not ([int]::TryParse($env:ACADEMICAI_TEST_PORT, [ref]$parsedPort)) -or $parsedPort -le 0 -or $parsedPort -ge 65536) {
+        [Console]::Error.WriteLine("Ungueltiger ACADEMICAI_TEST_PORT '$($env:ACADEMICAI_TEST_PORT)'. Erwartet wird eine Portnummer 1-65535. Teststart abgebrochen.")
+        exit 1
+    }
+    if ($parsedPort -eq 11435) {
+        [Console]::Error.WriteLine("ACADEMICAI_TEST_PORT=11435 ist der Live-Port und fuer Testinstanzen gesperrt. Teststart abgebrochen.")
+        exit 1
+    }
+    $testPort = $parsedPort
+}
+
+$testRuntimeDir = Join-Path $PSScriptRoot ".test-runtime"
+if (-not (Test-Path -LiteralPath $testRuntimeDir)) {
+    New-Item -ItemType Directory -Force -Path $testRuntimeDir | Out-Null
+}
+
+# Instanzkonfiguration fuer start_server.ps1: eigener Port, eigene PID-Datei.
+$env:ACADEMICAI_PROXY_PORT = "$testPort"
+$env:ACADEMICAI_PID_FILE = (Join-Path $testRuntimeDir "server-$testPort.pid")
+
+& (Join-Path $PSScriptRoot "start_server.ps1")
+exit $LASTEXITCODE

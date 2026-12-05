@@ -125,6 +125,15 @@ def test_check_backend_health_disabled_server_setting(monkeypatch):
     assert result == {"enabled": False, "ok": None}
 
 
+# Synthetische Backend-Header: die Health-Checks sollen offline laufen und
+# keine echten ACADEMICAI_CLIENT_* Zugangsdaten benoetigen.
+TEST_BACKEND_HEADERS = {
+    "X-Client-ID": "test",
+    "X-Client-Secret": "test",
+    "Content-Type": "application/json",
+}
+
+
 class _MockResponse:
     def __init__(self, status_code: int):
         self.status_code = status_code
@@ -172,6 +181,7 @@ def test_check_backend_health_non_200(monkeypatch):
     result = check_backend_health(
         enabled=True,
         base_url="https://test.academicai.ac.at",
+        headers=TEST_BACKEND_HEADERS,
     )
     assert result["enabled"] is True
     assert result["ok"] is False
@@ -187,6 +197,7 @@ def test_check_backend_health_exception(monkeypatch):
     result = check_backend_health(
         enabled=True,
         base_url="https://test.academicai.ac.at",
+        headers=TEST_BACKEND_HEADERS,
     )
     assert result["enabled"] is True
     assert result["ok"] is False
@@ -200,6 +211,7 @@ def test_check_backend_health_direct_client_injection():
         enabled=True,
         client=mock_client,  # type: ignore
         base_url="https://test.academicai.ac.at",
+        headers=TEST_BACKEND_HEADERS,
     )
     assert result["enabled"] is True
     assert result["ok"] is True

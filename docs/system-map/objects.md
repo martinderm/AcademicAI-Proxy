@@ -127,8 +127,8 @@ Wird von [`academicai/tool_emulation.py`](../../academicai/tool_emulation.py) au
 Das Modul [`academicai/config.py`](../../academicai/config.py) ist die zentrale **Single Source of Truth (SSOT)** für alle Laufzeitkonfigurationen, Umgebungsvariablen, Standardwerte, Schutzgrenzen und Validierungen des Proxies.
 
 ### Entkoppelte Initialisierung & Startup-Validierung
-- **Kein Crash beim Import:** Das reine Importieren von `academicai.config` oder `server` löst keine fatalen Validierungsfehler (`RuntimeError`) aus, selbst wenn Umgebungsvariablen nicht gesetzt sind oder Standard-Testschlüssel verwendet werden.
-- **Explizite Validierung (`validate_config()`):** Die Integritätsprüfung des Proxy-API-Keys (`_validate_proxy_api_key`) wird gezielt beim Anwendungsstart (`@app.on_event("startup")` bzw. `if __name__ == "__main__":`) oder explizit über `validate_config()` aufgerufen.
+- **Kein Crash beim Import:** Das reine Importieren von `academicai.config` oder `server` löst keine fatalen Validierungsfehler (`RuntimeError`) aus, selbst wenn Umgebungsvariablen nicht gesetzt sind oder ein Platzhalter-Schlüssel verwendet wird. Es gibt keinen impliziten Testschlüssel mehr; ein fehlender Schlüssel wird erst beim Dienststart geprüft.
+- **Explizite Validierung (`validate_config()`) — fail-closed:** Die Integritätsprüfung des Proxy-API-Keys (`_validate_proxy_api_key`) wird gezielt beim Anwendungsstart (Lifespan von `academicai/app.py` bzw. `if __name__ == "__main__":` in `server.py`) oder explizit über `validate_config()` aufgerufen. `server.py` fängt den `RuntimeError` ab, schreibt eine klare Meldung auf `stderr` und beendet den Prozess mit Exit-Code 1, bevor das Startbanner erscheint, uvicorn läuft oder ein Port gebunden wird.
 - **Rückwärtskompatibilität:** `server.py` re-exportiert alle Konfigurationskonstanten sowie `_validate_proxy_api_key`, sodass bestehende Tests und externe Aufrufer ohne Änderungen weiterfunktionieren.
 
 ### Konfigurations-Schema & Defaults
@@ -136,7 +136,7 @@ Das Modul [`academicai/config.py`](../../academicai/config.py) ist die zentrale 
 | Variable / Konstante | Env-Variable | Typ | Default | Zweck |
 | :--- | :--- | :--- | :--- | :--- |
 | `PORT` | `ACADEMICAI_PROXY_PORT` | `int` | `11435` | Live-Listen-Port für eingehende Client-Requests |
-| `API_KEY` | `ACADEMICAI_PROXY_API_KEY` | `str (Secret)` | `"test-proxy-key-123456"` | Bearer Token für Client-Authentifizierung am Proxy |
+| `API_KEY` | `ACADEMICAI_PROXY_API_KEY` | `str (Secret)` | `""` (kein impliziter Default) | Pflicht-Bearer-Token für Client-Authentifizierung am Proxy; wird beim Start validiert (nicht leer, kein Platzhalter, ≥ 16 Zeichen) und sonst fail-closed mit Exit-Code 1 beendet |
 | `BASE_URL` | `ACADEMICAI_BASE_URL` | `str` | `"https://academic-ai.boku.ac.at/api/v1"` | AcademicAI API-Basis-URL |
 | `CLIENT_ID` | `ACADEMICAI_CLIENT_ID` | `str (Secret)` | `""` | AcademicAI Backend API Client ID |
 | `CLIENT_SECRET` | `ACADEMICAI_CLIENT_SECRET` | `str (Secret)` | `""` | AcademicAI Backend API Client Secret |
