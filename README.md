@@ -294,7 +294,7 @@ Offline mode:
 E2E mode:
 
 - requires `ACADEMICAI_BASE_URL`, `ACADEMICAI_CLIENT_ID`, and `ACADEMICAI_CLIENT_SECRET` in `.env.localtest`
-- uses `ACADEMICAI_TEST_PROXY_API_KEY` from `.env.localtest` for the local proxy side; the started test instance is pinned to that test key, so a production `ACADEMICAI_PROXY_API_KEY` in the process environment cannot leak into the test instance
+- key and port precedence of the test instance, in this order: an explicitly set process-env `ACADEMICAI_TEST_PROXY_API_KEY` / `ACADEMICAI_TEST_PORT` wins over `.env.localtest` (`Import-EnvFile -PreserveExisting`); otherwise the test value from the file is used; only if no test key resolves anywhere does an inherited `ACADEMICAI_PROXY_API_KEY` stay unchanged, and the server then validates that inherited value fail-closed (the e2e client's test key would be rejected, not silently accepted)
 - validates `ACADEMICAI_TEST_BASE_URL` before a run: a pre-set value (process environment or `.env.localtest`) that names another port than the resolved `ACADEMICAI_TEST_PORT`, the live port `11435`, or is unparsable aborts with exit 1; otherwise the runner pins the base URL unconditionally to `http://127.0.0.1:<port>` of the instance it starts
 
 Instance-bound isolation tests (`tests/test_server_isolation.py`) start real servers on free foreign ports and therefore need a writable repo root. In a lane they run fully; in the primary checkout while the live service owns `server.pid`, they skip with a clear message instead of failing.
@@ -561,6 +561,8 @@ Or via pytest directly:
 ```powershell
 pytest -q
 ```
+
+`pytest -q` also collects the e2e tests: in the primary checkout, with backend credentials present (`.env` / `.env.localtest`), they start an instance via `start_test_server.ps1` and send real requests to the AcademicAI backend, which costs tokens. `.\run_local_tests.ps1 -Mode offline` is the cheap path: it runs `pytest -q -m "not e2e"`, starts no server and needs no backend credentials.
 
 To run end-to-end tests against the live AcademicAI backend (requires credentials configured in `.env.localtest`):
 

@@ -2,10 +2,17 @@
 
 The machine's process environment may carry a real production
 ``ACADEMICAI_PROXY_API_KEY``. ``start_test_server.ps1`` must pin the *test*
-instance to the test key (``ACADEMICAI_TEST_PROXY_API_KEY`` first, else the value
-from ``.env.localtest``) so a production key in the parent environment never wins
-and the e2e client's test key is accepted. ``start_server.ps1`` (live path) must
-keep honouring an explicitly set process-env key.
+instance to the test key so the e2e client's test key is accepted. The real
+resolution order is:
+
+1. an explicitly set process-env ``ACADEMICAI_TEST_PROXY_API_KEY`` (and
+   ``ACADEMICAI_TEST_PORT``) — ``Import-EnvFile -PreserveExisting`` keeps it,
+2. otherwise the value in ``.env.localtest``,
+3. otherwise an inherited ``ACADEMICAI_PROXY_API_KEY`` stays untouched and the
+   server validates it fail-closed.
+
+``start_server.ps1`` (live path) must keep honouring an explicitly set
+process-env key.
 
 Safety rules baked into this module:
 
@@ -136,6 +143,116 @@ def test_start_server_does_not_force_overwrite_process_key() -> None:
         "start_server.ps1 assigns $env:ACADEMICAI_PROXY_API_KEY itself "
         f"({forced.group(0).strip()!r}); the live path must keep honouring an "
         "explicitly set process-env key instead of overwriting it"
+    )
+
+
+PWSH_FUNCTION_RE = re.compile(r"(?im)^\s*function\s+[\w-]+")
+IMPORT_CALL_RE = re.compile(r"(?im)^\s*Import-EnvFile\s+-Path\s+\$envFile[^\r\n]*$")
+TEST_ENV_KEYS = ("ACADEMICAI_TEST_PROXY_API_KEY", "ACADEMICAI_TEST_PORT")
+
+
+def _ps_function_body(text: str, name: str) -> str:
+    """Return the source of the PowerShell ``function <name>`` up to the next one."""
+    match = re.search(rf"(?im)^\s*function\s+{re.escape(name)}\b", text)
+    if match is None:
+        return ""
+    remainder = text[match.end() :]
+    following = PWSH_FUNCTION_RE.search(remainder)
+    end = match.end() + (following.start() if following is not None else len(remainder))
+    return text[match.start() : end]
+
+
+def test_import_env_file_preserves_the_explicit_test_key_and_port() -> None:
+    """SUI-FINAL-fix-001: process TEST key/port must survive the env-file import."""
+    text = START_TEST_SCRIPT.read_text(encoding="utf-8")
+
+    preserve_calls = PRESERVE_RE.findall(text)
+    assert preserve_calls, (
+        "start_test_server.ps1 imports .env.localtest without -PreserveExisting; a "
+        "TEST_PROXY_API_KEY or TEST_PORT from the file then overwrites the explicit "
+        "process value and the key/port resolution is not deterministic"
+    )
+    preserved = [keys for keys in preserve_calls if all(key in keys for key in TEST_ENV_KEYS)]
+    assert preserved, (
+        "start_test_server.ps1 imports .env.localtest with -PreserveExisting "
+        f"({preserve_calls!r}) but does not preserve both {TEST_ENV_KEYS}; the file can "
+        "still overwrite the explicitly set process test key or test port"
+    )
+
+    body = _ps_function_body(text, "Import-EnvFile")
+    assert body, "could not extract the Import-EnvFile function from start_test_server.ps1"
+    assert re.search(r"\[string\[\]\]\s*\$PreserveExisting", body), (
+        f"Import-EnvFile has no [string[]]$PreserveExisting parameter:\n{body}"
+    )
+    guard = re.search(r"(?im)^\s*if\s*\(.*\$PreserveExisting.*\)", body)
+    assert guard is not None, (
+        f"Import-EnvFile ignores $PreserveExisting; the parameter has no effect:\n{body}"
+    )
+    assert "$key" in guard.group(0) and "GetEnvironmentVariable" in guard.group(0), (
+        "Import-EnvFile does not skip a preserved key only when it is already set in the "
+        f"process environment:\n{guard.group(0)}"
+    )
+
+    import_call = IMPORT_CALL_RE.search(text)
+    assert import_call is not None, "start_test_server.ps1 no longer imports .env.localtest"
+    assert "-PreserveExisting" in import_call.group(0), (
+        "start_test_server.ps1 calls Import-EnvFile -Path $envFile without "
+        f"-PreserveExisting: {import_call.group(0)!r}"
+    )
+
+
+def test_import_env_file_preserve_existing_keeps_process_values(tmp_path: Path) -> None:
+    """SUI-FINAL-fix-001: the function itself must not overwrite a set process value.
+
+    Runs the real ``Import-EnvFile`` source from ``start_test_server.ps1`` against
+    a controlled env file, so the semantics are pinned even when the checkout has
+    no ``.env.localtest`` with conflicting values.
+    """
+    text = START_TEST_SCRIPT.read_text(encoding="utf-8")
+    body = _ps_function_body(text, "Import-EnvFile")
+    assert body, "could not extract the Import-EnvFile function from start_test_server.ps1"
+
+    env_file = tmp_path / ".env.localtest"
+    env_file.write_text(
+        "ACADEMICAI_PROXY_API_KEY=file-production-value\n"
+        "ACADEMICAI_TEST_PROXY_API_KEY=file-test-key-987654\n"
+        "ACADEMICAI_TEST_PORT=11439\n",
+        encoding="utf-8",
+    )
+    probe = tmp_path / "probe-preserve.ps1"
+    probe.write_text(
+        body
+        + "\n"
+        + f"Import-EnvFile -Path '{env_file}' -PreserveExisting @('ACADEMICAI_TEST_PROXY_API_KEY','ACADEMICAI_TEST_PORT')\n"
+        + "Write-Output $env:ACADEMICAI_TEST_PROXY_API_KEY\n"
+        + "Write-Output $env:ACADEMICAI_TEST_PORT\n"
+        + "Write-Output $env:ACADEMICAI_PROXY_API_KEY\n",
+        encoding="utf-8",
+    )
+
+    env = _clean_env()
+    env["ACADEMICAI_TEST_PROXY_API_KEY"] = TEST_PROXY_KEY
+    env["ACADEMICAI_TEST_PORT"] = "11499"
+    result = subprocess.run(
+        [*PWSH, str(probe)],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+
+    values = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    assert result.returncode == 0, (
+        f"Import-EnvFile -PreserveExisting failed: rc={result.returncode} "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert values[-3:] == [TEST_PROXY_KEY, "11499", "file-production-value"], (
+        "Import-EnvFile did not keep the explicit process TEST key/port while taking the "
+        f"file value for the non-preserved production key: {values!r}"
     )
 
 
@@ -398,4 +515,47 @@ def test_test_instance_rejects_production_key(
         "the test instance accepted the production ACADEMICAI_PROXY_API_KEY "
         f"(HTTP {response.status_code}); it must be pinned to the test key; "
         f"body={response.text!r}"
+    )
+
+
+def test_explicit_test_port_and_key_win_over_env_localtest(
+    test_instance: ServerInstance,
+) -> None:
+    """SUI-FINAL-fix-001: the instance listens on, and accepts, the process values.
+
+    ``test_instance`` sets ``ACADEMICAI_TEST_PROXY_API_KEY`` and
+    ``ACADEMICAI_TEST_PORT`` explicitly and starts the instance while a real
+    ``.env.localtest`` is present (the checkout's file or a placeholder). If the
+    import could overwrite either value, the instance would answer on the file's
+    port or reject the process test key; both make this test fail regardless of
+    what the checkout's file contains.
+    """
+    assert (LANE_ROOT / ".env.localtest").exists(), (
+        "precondition: .env.localtest is not present; the precedence over a real file "
+        "cannot be proven"
+    )
+    assert test_instance.port not in RESERVED_PORTS, (
+        f"the module fixture picked a reserved port {test_instance.port}"
+    )
+
+    assert _wait_http_ok(test_instance.port, timeout=5.0) is not None, (
+        f"no instance answers on the explicitly set ACADEMICAI_TEST_PORT "
+        f"{test_instance.port}; a value from .env.localtest or ACADEMICAI_PROXY_PORT "
+        f"won instead. stdout={test_instance.stdout!r} stderr={test_instance.stderr!r}"
+    )
+    assert _port_owners(test_instance.port), (
+        f"no listener owns the explicitly set ACADEMICAI_TEST_PORT {test_instance.port}"
+    )
+
+    response = _http_get(
+        test_instance.port,
+        AUTH_PROBE_PATH,
+        headers={"Authorization": f"Bearer {TEST_PROXY_KEY}"},
+    )
+    assert response is not None and response.status_code == 200, (
+        "the instance on the explicitly set test port rejected the explicitly set "
+        f"ACADEMICAI_TEST_PROXY_API_KEY: status="
+        f"{response.status_code if response is not None else 'no response'}; "
+        "a key from .env.localtest or the production key won instead; "
+        f"stdout={test_instance.stdout!r} stderr={test_instance.stderr!r}"
     )

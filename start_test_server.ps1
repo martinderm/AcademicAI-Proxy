@@ -6,14 +6,19 @@
 #   PID-Datei             .test-runtime/server-<port>.pid
 #
 # Die Live-PID-Datei server.pid im Repo-Wurzelverzeichnis wird nie gelesen oder
-# geschrieben. Der Proxy-Schluessel der Testinstanz ist immer der Testwert:
-# ACADEMICAI_TEST_PROXY_API_KEY, sonst der Wert aus .env.localtest. Ein im
-# Prozess-Env geerbter Produktionsschluessel ACADEMICAI_PROXY_API_KEY gewinnt
-# dadurch nie. Ist kein Testschluessel aufloesbar, bleibt der geerbte Wert
-# unveraendert; der Server validiert dann fail-closed.
+# geschrieben. Der Proxy-Schluessel der Testinstanz wird in dieser Reihenfolge
+# aufgeloest:
+#   1. ACADEMICAI_TEST_PROXY_API_KEY aus dem Prozess-Env (gewinnt gegen die Datei),
+#   2. sonst der Testwert aus .env.localtest,
+#   3. sonst bleibt ein geerbter ACADEMICAI_PROXY_API_KEY unveraendert; der Server
+#      validiert ihn dann fail-closed.
+# Analog gewinnt ein explizit gesetzter Prozess-ACADEMICAI_TEST_PORT gegen die Datei.
 
 function Import-EnvFile {
-    param([string]$Path)
+    param(
+        [string]$Path,
+        [string[]]$PreserveExisting = @()
+    )
     if (-not (Test-Path -LiteralPath $Path)) {
         return
     }
@@ -24,7 +29,13 @@ function Import-EnvFile {
         }
         $parts = $_ -split '=', 2
         if ($parts.Count -eq 2) {
-            [System.Environment]::SetEnvironmentVariable($parts[0].Trim(), $parts[1].Trim(), 'Process')
+            $key = $parts[0].Trim()
+            # Ein explizit im Prozess-Env gesetzter Wert gewinnt gegen die Datei;
+            # ein leerer/nicht gesetzter Wert laesst den Dateiwert zu.
+            if ($PreserveExisting -contains $key -and [System.Environment]::GetEnvironmentVariable($key, 'Process')) {
+                return
+            }
+            [System.Environment]::SetEnvironmentVariable($key, $parts[1].Trim(), 'Process')
         }
     }
 }
@@ -96,12 +107,16 @@ if (-not (Test-Path -LiteralPath $envFile)) {
     exit 1
 }
 
-Import-EnvFile -Path $envFile
+Import-EnvFile -Path $envFile -PreserveExisting @("ACADEMICAI_TEST_PROXY_API_KEY","ACADEMICAI_TEST_PORT")
 
-# Schluessel der Testinstanz: ACADEMICAI_TEST_PROXY_API_KEY gewinnt, sonst der
-# Wert aus .env.localtest. Der Schluessel wird unbedingt auf diesen Testwert
-# gesetzt, damit ein geerbter Produktionsschluessel nicht gewinnt.
+# Schluessel der Testinstanz, echte Reihenfolge: expliziter Prozess-Testschluessel
+# > Testwert aus .env.localtest > geerbter Produktionsschluessel (Fallback, wird
+# vom Server fail-closed validiert). Der Testwert wird unbedingt gesetzt, bevor
+# start_server.ps1 aufgerufen wird.
 $testProxyKey = $env:ACADEMICAI_TEST_PROXY_API_KEY
+if (-not $testProxyKey) {
+    $testProxyKey = Get-EnvFileValue -Path $envFile -Key "ACADEMICAI_TEST_PROXY_API_KEY"
+}
 if (-not $testProxyKey) {
     $testProxyKey = Get-EnvFileValue -Path $envFile -Key "ACADEMICAI_PROXY_API_KEY"
 }
