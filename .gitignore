@@ -31,3 +31,4 @@ Thumbs.db
 skill_snippets.json
 .env.localtest
 openchamber.pid
+/.agents/skills.yaml
