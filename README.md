@@ -294,7 +294,8 @@ Offline mode:
 E2E mode:
 
 - requires `ACADEMICAI_BASE_URL`, `ACADEMICAI_CLIENT_ID`, and `ACADEMICAI_CLIENT_SECRET` in `.env.localtest`
-- uses `ACADEMICAI_TEST_PROXY_API_KEY` / `ACADEMICAI_TEST_BASE_URL` from `.env.localtest` for the local proxy side
+- uses `ACADEMICAI_TEST_PROXY_API_KEY` from `.env.localtest` for the local proxy side
+- validates `ACADEMICAI_TEST_BASE_URL` before a run: a pre-set value (process environment or `.env.localtest`) that names another port than the resolved `ACADEMICAI_TEST_PORT`, the live port `11435`, or is unparsable aborts with exit 1; otherwise the runner pins the base URL unconditionally to `http://127.0.0.1:<port>` of the instance it starts
 
 Quick start for local testing:
 

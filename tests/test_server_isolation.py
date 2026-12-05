@@ -1350,3 +1350,265 @@ def test_unknown_lane_pid_file_entry_is_left_untouched() -> None:
             pass
         _kill_pids([stranger], owner_pids)
 
+
+# ---------------------------------------------------------------------------
+# Fix-round regressions (ISO-FINAL): start-timeout tree teardown and the
+# documented e2e base-URL conflict behaviour
+# ---------------------------------------------------------------------------
+
+DOCS_MAP = LANE_ROOT / "docs" / "system-map"
+PROCESSES_DOC = DOCS_MAP / "processes.md"
+EFFECTS_DOC = DOCS_MAP / "effects.md"
+README_DOC = LANE_ROOT / "README.md"
+
+TREE_KILL_HELPER = "Stop-StartAttemptProcessTree"
+TREE_KILL_CALL = "Stop-StartAttemptProcessTree -RootProcessId $result.ProcessId"
+WRAPPER_ONLY_KILL = "Stop-Process -Id $result.ProcessId"
+
+# The two failure branches of start_server.ps1 after a successful WMI create:
+# a listener owned by something else, and no listener at all after the timeout.
+BRANCH_FOREIGN_LISTENER = "die kein server.py dieses Repositorys ist"
+BRANCH_NO_LISTENER = "kein server.py-Prozess dieses Repositorys besitzt den Listener"
+
+_PS_FUNCTION = re.compile(r"(?i)^\s*function\s+[\w-]+")
+
+
+def _brace_delta(line: str) -> int:
+    """Return the net brace count of one PowerShell line, ignoring strings/comments."""
+    depth = 0
+    quote = ""
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote:
+            if char == "`":  # backtick escape inside a double-quoted string
+                index += 1
+            elif char == quote:
+                quote = ""
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "#":  # inline comment runs to the end of the line
+            break
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+        index += 1
+    return depth
+
+
+def _brace_block(lines: list[str], start: int) -> list[str]:
+    """Return the lines of the brace block opened on ``lines[start]``."""
+    body: list[str] = []
+    depth = 0
+    opened = False
+    for index in range(start, len(lines)):
+        line = lines[index]
+        body.append(line)
+        delta = _brace_delta(line)
+        depth += delta
+        if delta > 0:
+            opened = True
+        if opened and depth <= 0:
+            return body
+    return body
+
+
+def _ps_function_body(text: str, name: str) -> str:
+    """Return the source of the PowerShell ``function <name>`` brace block."""
+    pattern = re.compile(rf"(?i)^\s*function\s+{re.escape(name)}\b")
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if pattern.match(line):
+            return "\n".join(_brace_block(lines, index))
+    return ""
+
+
+def _lines_after(text: str, marker: str, window: int = 8) -> str:
+    """Return the ``window`` lines that follow the first line holding ``marker``."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if marker in line:
+            return "\n".join(lines[index : index + window])
+    return ""
+
+
+def _start_text() -> str:
+    assert START_SCRIPT.is_file(), f"{START_SCRIPT} does not exist"
+    return START_SCRIPT.read_text(encoding="utf-8")
+
+
+def _doc(path: Path) -> str:
+    assert path.is_file(), f"{path} does not exist"
+    return path.read_text(encoding="utf-8")
+
+
+def test_start_failure_branches_tear_down_the_whole_process_tree() -> None:
+    """ISO-FINAL: both failed-start branches must kill the tree, not the wrapper.
+
+    Reverting to a wrapper-only ``Stop-Process -Id $result.ProcessId`` leaves the
+    python child alive; it can bind the port later and leave a PID file without a
+    listener. Each branch message must therefore be followed by the tree kill.
+    """
+    text = _start_text()
+
+    for branch in (BRANCH_FOREIGN_LISTENER, BRANCH_NO_LISTENER):
+        assert branch in text, (
+            f"start_server.ps1 no longer reports the failed-start branch {branch!r}; "
+            "the tree teardown of that branch cannot be pinned"
+        )
+        after = _lines_after(text, branch)
+        assert TREE_KILL_CALL in after, (
+            f"the start_server.ps1 failure branch {branch!r} does not call "
+            f"{TREE_KILL_HELPER}; a failed start would leave the wrapper's python child "
+            f"running:\n{after}"
+        )
+
+    call_sites = text.count(TREE_KILL_CALL)
+    assert call_sites >= 2, (
+        f"start_server.ps1 has {call_sites} tree-kill call site(s) for $result.ProcessId; "
+        "both failure branches (foreign listener and no listener after the timeout) "
+        "must tear down the process tree"
+    )
+
+    assert WRAPPER_ONLY_KILL not in text, (
+        f"start_server.ps1 still contains a wrapper-only kill ({WRAPPER_ONLY_KILL}); "
+        "that leaves the python child of the start attempt alive"
+    )
+
+
+def test_start_attempt_tree_kill_helper_uses_taskkill_with_tree_flag() -> None:
+    """ISO-FINAL: the helper exists and really kills with ``taskkill ... /T``."""
+    text = _start_text()
+    body = _ps_function_body(text, TREE_KILL_HELPER)
+
+    # Anti-vacuity: prove the extraction captured this helper and not the whole
+    # file or an empty string.
+    assert body, f"could not extract the body of the PowerShell function {TREE_KILL_HELPER}"
+    assert body.splitlines()[0].lower().lstrip().startswith("function"), (
+        f"the extracted block does not start at a function definition: {body.splitlines()[:1]!r}"
+    )
+    assert "param(" in body, f"{TREE_KILL_HELPER} body has no param block: {body!r}"
+    assert "$RootProcessId" in body, f"{TREE_KILL_HELPER} body does not use $RootProcessId: {body!r}"
+    assert "$port = 11435" not in body, (
+        f"the extraction of {TREE_KILL_HELPER} ran past the function into the script body"
+    )
+
+    assert "taskkill" in body, (
+        f"{TREE_KILL_HELPER} no longer invokes taskkill; only a shell-level kill would remain"
+    )
+    assert re.search(r"['\"]/T['\"]", body), (
+        f"{TREE_KILL_HELPER} passes no quoted /T argument to taskkill, so it kills only the "
+        f"wrapper instead of the process tree:\n{body}"
+    )
+    # The taskkill branch must really execute: a constant or inverted availability
+    # check would keep the text while silently degrading to the wrapper-only kill.
+    assert re.search(r"\$hasTaskkill\s*=\s*Test-Path\s+-LiteralPath\s+\$taskkill", body), (
+        f"{TREE_KILL_HELPER} no longer derives its taskkill availability from the taskkill "
+        f"executable; a constant would disable the tree kill:\n{body}"
+    )
+    # The resolved binary must be the real taskkill, not an arbitrary path.
+    assert re.search(r'Join-Path\s+\$env:SystemRoot\s+"System32\\taskkill\.exe"', body), (
+        f"{TREE_KILL_HELPER} no longer resolves System32\\taskkill.exe; a wrong path makes "
+        f"the tree kill a silent no-op:\n{body}"
+    )
+    assert re.search(r"if\s*\(\s*\$hasTaskkill\s*\)", body), (
+        f"{TREE_KILL_HELPER} does not guard the taskkill call with $hasTaskkill:\n{body}"
+    )
+    assert re.search(r"Start-Process\s+-FilePath\s+\$taskkill[^\n]*'/T'", body), (
+        f"{TREE_KILL_HELPER} has no Start-Process taskkill invocation carrying '/T':\n{body}"
+    )
+
+    # The helper's own Stop-Process is a fallback, not the primary kill.
+    assert re.search(r"Stop-Process\s+-Id\s+\$target", body), (
+        f"{TREE_KILL_HELPER} lost its per-target Stop-Process fallback:\n{body}"
+    )
+
+    # All Stop-Process usage of start_server.ps1 lives inside the helper: a kill
+    # added to a failure branch would show up here.
+    assert text.count("Stop-Process") == body.count("Stop-Process"), (
+        "start_server.ps1 uses Stop-Process outside "
+        f"{TREE_KILL_HELPER}; failed-start teardown must go through the tree kill"
+    )
+
+
+def test_processes_doc_documents_the_base_url_abort() -> None:
+    """ISO-FINAL: processes.md must document the abort, not a silent default."""
+    text = _doc(PROCESSES_DOC)
+    lowered = text.lower()
+
+    assert "falls nicht vorbelegt" not in lowered, (
+        "docs/system-map/processes.md still claims the e2e base URL is only set if not "
+        "pre-set; the runner aborts on a conflicting pre-set value instead"
+    )
+
+    base_lines = [line for line in text.splitlines() if "ACADEMICAI_TEST_BASE_URL" in line]
+    assert base_lines, "docs/system-map/processes.md no longer mentions ACADEMICAI_TEST_BASE_URL"
+    conflicting = [
+        line
+        for line in base_lines
+        if ("abgebrochen" in line.lower() or re.search(r"(?i)\bbricht\b.*\bab\b", line))
+    ]
+    assert conflicting, (
+        "docs/system-map/processes.md does not document that the e2e run aborts on a "
+        f"conflicting ACADEMICAI_TEST_BASE_URL: {base_lines!r}"
+    )
+    assert any("11435" in line for line in conflicting), (
+        "docs/system-map/processes.md does not name the live port 11435 as a conflicting "
+        f"base URL: {conflicting!r}"
+    )
+
+
+def test_effects_doc_states_pid_file_is_written_before_bind() -> None:
+    """ISO-FINAL: effects.md must name the pre-bind PID file, not deny it exists."""
+    text = _doc(EFFECTS_DOC)
+
+    assert "schreibt keine PID-Datei" not in text, (
+        "docs/system-map/effects.md still claims start_server.ps1 writes no PID file at all; "
+        "a failed start can leave the PID file the lifespan wrote before the bind"
+    )
+
+    pre_bind_lines = [
+        line
+        for line in text.splitlines()
+        if "PID-Datei" in line and "Bind" in line and re.search(r"(?i)\bvor\b", line)
+    ]
+    assert pre_bind_lines, (
+        "docs/system-map/effects.md does not state that the lifespan writes the PID file "
+        "before the socket bind"
+    )
+
+
+def test_readme_documents_the_validated_base_url_contract() -> None:
+    """ISO-FINAL: README must not claim the base URL is taken from .env.localtest unvalidated."""
+    text = _doc(README_DOC)
+
+    assert "ACADEMICAI_TEST_BASE_URL" in text, "README.md no longer mentions ACADEMICAI_TEST_BASE_URL"
+
+    legacy_claim = re.search(
+        r"ACADEMICAI_TEST_PROXY_API_KEY`\s*/\s*`ACADEMICAI_TEST_BASE_URL`\s+from\s+`?\.env\.localtest`?",
+        text,
+    )
+    assert legacy_claim is None, (
+        "README.md still claims ACADEMICAI_TEST_BASE_URL is simply taken from .env.localtest; "
+        "the runner validates it before a run"
+    )
+
+    base_lines = [line for line in text.splitlines() if "ACADEMICAI_TEST_BASE_URL" in line]
+    unvalidated = [
+        line
+        for line in base_lines
+        if re.search(r"(?i)from\s+`?\.env\.localtest`?", line)
+        and not re.search(r"(?i)validat|abort|pin", line)
+    ]
+    assert not unvalidated, (
+        "README.md still claims the e2e base URL comes from .env.localtest without "
+        f"validation: {unvalidated!r}"
+    )
+    assert any(re.search(r"(?i)validat", line) for line in base_lines), (
+        "README.md does not state that ACADEMICAI_TEST_BASE_URL is validated before a run"
+    )
+    assert any(re.search(r"(?i)abort", line) for line in base_lines), (
+        "README.md does not state that a conflicting pre-set ACADEMICAI_TEST_BASE_URL aborts"
+    )
+
