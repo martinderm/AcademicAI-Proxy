@@ -5,7 +5,8 @@ Setzt die Toolwahl eines Clients *vor* der Serialisierung der Modellantwort durc
 Ein einziger Prüfpfad wird von der Chat-Completions- und der Responses-Route
 genutzt (beide laufen durch ``_execute_completion_pipeline``):
 
-  canonical_tool_choice(raw)   -> der EINE kanonische Zustand (einziger Rohleser)
+  canonical_tool_choice(raw)   -> der EINE kanonische Zustand (einziger Rohleser
+                                  der tool_choice-Angabe in diesem Modul)
   normalize_tool_choice(raw)   -> derselbe Zustand als ToolChoiceDecision
   plan_tools(tools, decision)  -> die tatsächlich anzubietenden Tool-Definitionen
   validate_result(...)         -> typisierte Ausnahme bei Verstoss
@@ -20,8 +21,12 @@ gemeinsam und liefert *genau einen* Zustand:
   ``parallel_ok``   False nur bei explizitem ``parallel_tool_calls: false``
   ``requires_call`` ob mindestens ein Aufruf verpflichtend ist
 
-Kein anderer Codepfad liest diese Rohschlüssel; ``app.py`` und ``responses.py``
-konsumieren nur den normalisierten Zustand.
+Kein anderer Codepfad **in diesem Modul** liest diese Rohschlüssel; ``app.py`` und
+``responses.py`` konsumieren nur den normalisierten Zustand. ``tool_emulation.py`` liest
+``function``/``name`` weiterhin selbst für die Prompt-Erzeugung — über HTTP kein
+Umgehungspfad, weil die Pipeline die normalisierte Entscheidung übergibt, für direkte
+Aufrufer der Emulations-Helfer aber ein zweiter Rohleser. Diese Lücke schließt T1d
+(striktes Eingangsschema mit genau einem tabellengesteuerten Leser).
 
 **Explizite Präzedenz** (erster Treffer gewinnt, in dieser Reihenfolge):
 
