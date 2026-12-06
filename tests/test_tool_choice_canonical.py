@@ -1502,13 +1502,30 @@ def _agnostic_reads(node: ast.AST, keys: frozenset[str]) -> set[str]:
     return reads
 
 
+def all_functions(tree: ast.Module) -> list[ast.AST]:
+    """
+    **Every** function/method definition of a module, including class members.
+
+    A list, not a dict: two definitions with the same name in one module are two
+    nodes, and a dict would silently keep only the last one. That is exactly the
+    hole review round 5 found -- a second ``__init__`` (there are seven) or a
+    duplicated helper name hid a reader from every guard.
+    """
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+
+
 def tree_functions(tree: ast.Module) -> dict[str, ast.AST]:
-    """Every named function/method of a module, including class members."""
-    functions: dict[str, ast.AST] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            functions[node.name] = node
-    return functions
+    """
+    Name -> node, for the allowlist logic.
+
+    Convenience only; scanning must use :func:`all_functions`, because this dict
+    keeps just the last definition of a duplicated name.
+    """
+    return {node.name: node for node in all_functions(tree)}
 
 
 def own_nodes(node: ast.AST) -> list[ast.AST]:
@@ -1584,10 +1601,10 @@ def test_h_no_other_package_module_reads_a_choice_only_key():
         else:
             allowed = set()
 
-        for name, node in functions.items():
+        for node in all_functions(tree):
             reads = _agnostic_reads(node, CHOICE_ONLY_KEYS)
-            if reads and name not in allowed:
-                offenders.append(f"{path.name}:{name} reads {sorted(reads)}")
+            if reads and node.name not in allowed:
+                offenders.append(f"{path.name}:{node.name} reads {sorted(reads)}")
 
     assert inspected, "the package-wide guard found no modules to inspect"
     assert not offenders, (
@@ -1633,13 +1650,13 @@ def test_h_the_enforcement_module_names_every_raw_reader():
     }
     raw_receivers = raw_receivers_for()
     offenders: list[str] = []
-    for name, node in functions.items():
-        if name in allowed_readers:
+    for node in all_functions(ast.parse(ENFORCEMENT_MODULE.read_text(encoding="utf-8"))):
+        if node.name in allowed_readers:
             continue
         reads = raw_key_reads(node, raw_receivers)
         reads |= _agnostic_reads(node, CHOICE_ONLY_KEYS)
         if reads:
-            offenders.append(f"{name} reads {sorted(reads)}")
+            offenders.append(f"{node.name} reads {sorted(reads)}")
 
     assert not offenders, (
         f"{ENFORCEMENT_MODULE.name} interprets the raw client keys outside the named "
@@ -1749,10 +1766,10 @@ def test_h_a_renamed_parameter_reader_in_the_emulation_helpers_is_caught():
     covered = reachable_functions(functions, choice_helpers)
 
     offenders = [
-        f"{name} reads {sorted(reads)}"
-        for name in sorted(covered | set(functions))
-        for reads in (receiver_agnostic_raw_reads(functions[name]),)
-        if reads and name not in tool_definition_readers
+        f"{node.name} reads {sorted(reads)}"
+        for node in all_functions(ast.parse(emulation.read_text(encoding="utf-8")))
+        for reads in (receiver_agnostic_raw_reads(node),)
+        if reads and node.name not in tool_definition_readers
     ]
     assert not offenders, (
         "tool_emulation.py interprets the raw tool_choice keys instead of consuming the "

@@ -2193,12 +2193,68 @@ def test_k_an_oversized_entry_is_413_on_both_routes(route, guarded_client):
 
 @pytest.mark.parametrize("route", ["chat", "responses"])
 def test_k_exactly_the_limit_is_still_accepted(route, guarded_client):
-    """The bound is inclusive: 64 entries pass the bound (the limit is not off by one)."""
+    """
+    The size bound is inclusive: 64 entries are **not** a size violation.
+
+    Scope, explicitly: this proves the *limit* is not off by one, not that the
+    declaration is legal. 64 entries without a usable name are still rejected by the
+    declaration walk (a different check, and the body below is deliberately minimal).
+    An earlier version of this test asserted ``attempted == ["upstream"]`` here and
+    failed, because the declaration itself was invalid -- which is the correct
+    behaviour and not a stub problem.
+    """
     client, headers, attempted = guarded_client
     response = _posted_tool_choice(client, headers, route, _subset_body(64, depth=1))
     assert "exceeds the limit" not in response.text, (
         f"{route} rejected exactly 64 entries at the bound; the limit is off by one "
         f"(body: {response.text[:200]})"
+    )
+
+
+@pytest.mark.parametrize("route", ["chat", "responses"])
+def test_k_a_legal_request_really_reaches_the_stubbed_seam(route, guarded_client):
+    """
+    Prove the fixture's stub is live, so ``assert not attempted`` is not vacuous.
+
+    The request must be legal *end to end*: a subset naming `alpha` needs `alpha` in
+    the offered catalogue, otherwise the pipeline rejects it with
+    ``tool_choice_violation`` before any upstream call and the stub proves nothing.
+    (An earlier version of this test forgot the catalogue and failed for that reason --
+    correct behaviour, wrong test.)
+    """
+    from fastapi.testclient import TestClient
+
+    import server
+
+    _client, _headers, attempted = guarded_client
+    own = TestClient(server.app)
+    auth = {"Authorization": f"Bearer {server.API_KEY}"}
+    tool = {"type": "function", "function": {"name": "alpha", "parameters": {"type": "object"}}}
+    choice = {"allowed_tools": {"mode": "auto", "tools": [tool]}}
+    if route == "chat":
+        payload = {
+            "model": "gpt-5-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [tool],
+            "tool_choice": choice,
+        }
+        response = own.post("/v1/chat/completions", headers=auth, json=payload)
+    else:
+        payload = {
+            "model": "gpt-5-mini",
+            "input": "hi",
+            "tools": [tool],
+            "tool_choice": choice,
+        }
+        response = own.post("/v1/responses", headers=auth, json=payload)
+
+    assert response.status_code != 413, (
+        f"{route}: a legal one-entry subset was rejected by the guard: {response.text[:200]}"
+    )
+    assert attempted == ["upstream"], (
+        f"{route}: a legal request did not reach the stubbed upstream seam "
+        f"(attempted={attempted!r}, status={response.status_code}, "
+        f"body={response.text[:160]}); the fixture would be vacuous for every refusal test"
     )
 
 
