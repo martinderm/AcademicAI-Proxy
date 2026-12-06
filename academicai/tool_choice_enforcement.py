@@ -13,11 +13,15 @@ genutzt (beide laufen durch ``_execute_completion_pipeline``):
   validate_result(...)         -> typisierte Ausnahme bei Verstoss
 
 **Zwei Schichten, beide total.** :func:`translate_tool_choice` ist der einzige
-Ort **im Paket**, der die Rohangabe liest, und er ist datengetrieben: die
+Ort im Modul, der die Rohangabe *interpretiert*, und er ist datengetrieben: die
 Übersetzungstabelle :data:`TOOL_CHOICE_FORMS` ist die eigentliche Regel, ein
 generischer Matcher wertet sie aus. Auch ``tool_emulation.py`` legt die Angabe
 nicht ein zweites Mal aus -- es nimmt den kanonischen Zustand (oder den Adapter
-``ToolChoiceDecision``) entgegen. Jede Zeile deklariert
+``ToolChoiceDecision``) entgegen. Eine zweite, rein begrenzende Lesestelle gibt es
+in :func:`limit_tool_choice_subset`: sie zählt die Einträge einer
+``allowed_tools``-Teilmenge und misst ihre Größe, damit der Request-Guard einen
+feindlichen Body ablehnen kann, *bevor* die Traversierung startet -- sie
+interpretiert die Angabe nicht. Jede Zeile deklariert
 
   ``top_keys``    die erlaubten Top-Level-Schlüssel der Form,
   ``nested``      Pfad -> erlaubte Schlüssel *jedes* verschachtelten Objekts
@@ -63,6 +67,15 @@ Eintrag (kein Objekt, ohne Namen, hosted) lehnt die ganze Teilmenge ab, weil ein
 stilles Weglassen sie *ausweiten* würde -- der Client erlaubte dann mehr, als er
 geschrieben hat. Doppelte Namen werden in Client-Reihenfolge entdoppelt.
 
+**Der ``type`` eines Tool-Eintrags ist aufgezählt.** Fehlt er, ist der Eintrag
+eine Funktions-Deklaration (dieselbe Regel wie oben: die Abwesenheit sagt
+nichts Falsches). Steht er da, muss er ``"function"`` sein -- ``strip`` + ``lower``
+wie überall bei ``type``-**Werten**, also ist ``"FUNCTION"`` zulässig. Jeder andere
+Wert ist ein ``400`` mit Pfad ``allowed_tools.tools[i].type`` (bzw.
+``tools[i].type``); ein hosted Typ (``web_search``, ``file_search``, …) bekommt
+dieselbe eigene Hosted-Meldung wie die oberste Ebene, damit der Client nicht nach
+einem Schreibfehler sucht.
+
 Unterstützte Entscheidungen (je eine Tabellenzeile):
 
   ``none``      reiner Textpfad: kein Katalog, keine Tool-Anweisung, keine JSON-Hülle;
@@ -88,8 +101,11 @@ zuerst geprüft.
 
 Jeder Verstoss wird als :class:`ToolChoiceError` (HTTP 400) mit einem stabilen
 ``code`` und einer Meldung, die den Grund nennt, geworfen. Das ist die einzige
-HTTP-Abbildung; die Exception wird zentral vom ``AcademicAIError``-Handler der
-App serialisiert (Body: ``{"error": {"code": ..., "message": ...}}``).
+HTTP-Abbildung *für Toolwahl-Verstöße*; die Größengrenzen der Teilmenge
+(:func:`limit_tool_choice_subset`) antworten dagegen ``413``/``422`` wie ``tools``,
+weil sie kein Toolwahl-Vertrag sind. Die Exception wird zentral vom
+``AcademicAIError``-Handler der App serialisiert
+(Body: ``{"error": {"code": ..., "message": ...}}``).
 """
 
 from collections.abc import Mapping
@@ -483,7 +499,8 @@ def _tool_name(tool_def: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Generischer Tabellen-Matcher (Spec T1d) -- der einzige Rohleser
+# Generischer Tabellen-Matcher (Spec T1d) -- der interpretierende Rohleser;
+# die rein begrenzende zweite Lesestelle ist limit_tool_choice_subset
 # ---------------------------------------------------------------------------
 
 #: Das Rohvokabular der Client-Angabe. Eine Zeile darf daraus nichts erfinden --
@@ -1175,7 +1192,7 @@ def translate_tool_choice(
     Schicht 1: die Rohangabe -> kanonischer Zustand ODER ``400`` (tabellengesteuert).
 
     Dies ist der **einzige** Ort im Modul, der die Rohschlüssel der Client-Angabe
-    liest -- und er entscheidet nichts selbst: :func:`_select_form` wählt die
+    *interpretiert* -- und er entscheidet nichts selbst: :func:`_select_form` wählt die
     passende Zeile aus :data:`TOOL_CHOICE_FORMS`, :func:`_walk_declaration` prüft
     deren Schlüssel, Typen, Pflichtangaben und Aufzählungen rekursiv, und
     :func:`_translated_state` bildet daraus den Zustand. Eine weitere akzeptierte
@@ -1321,11 +1338,13 @@ def canonical_tool_choice(
     """
     Der öffentliche EINE Normalisierer: dünner Wrapper über beide Schichten.
 
-    ``translate_tool_choice`` wertet die Tabelle aus (einziger Rohleser),
-    ``validate_canonical`` prüft den resultierenden Zustand. Bestehende Aufrufer
-    und Suiten bleiben damit unverändert; die Rohschlüssel liest ausschließlich
-    die tabellengesteuerte Übersetzung, die sie in **einem** Zug
-    (:func:`_declaration_shape`) aufnimmt.
+    ``translate_tool_choice`` wertet die Tabelle aus (der interpretierende
+    Rohleser), ``validate_canonical`` prüft den resultierenden Zustand. Bestehende
+    Aufrufer und Suiten bleiben damit unverändert; die Rohschlüssel *interpretiert*
+    ausschließlich die tabellengesteuerte Übersetzung, die sie in **einem** Zug
+    (:func:`_declaration_shape`) aufnimmt. Die rein begrenzende zweite Lesestelle
+    (:func:`limit_tool_choice_subset`) läuft nur im Request-Guard, vor jeder
+    Interpretation, und bildet keinen Zustand.
 
     Raises:
         ToolChoiceError: 400 ``unsupported_tool_choice`` aus beiden Schichten.
@@ -1335,12 +1354,27 @@ def canonical_tool_choice(
     )
 
 
+@dataclass(frozen=True)
+class EntryBoundViolation:
+    """Eine überschrittene Grenze der ``tool_choice``-Teilmenge, mit HTTP-Status.
+
+    Diese Prüfung ist **kein** Toolwahl-Vertrag: es geht um Größen und Form, nicht
+    um Bedeutung. Deshalb trägt sie ihren HTTP-Status selbst, statt einen
+    ``unsupported_tool_choice`` zu erfinden -- eine zu große Teilmenge ist
+    dasselbe wie zu viele ``tools`` (``413``), und ein Eintrag, der kein Objekt
+    ist, ist derselbe Schemafehler (``422``).
+    """
+
+    status: int
+    message: str
+
+
 def limit_tool_choice_subset(
     body: Any,
     *,
     max_entries: int,
     max_schema_chars: int,
-) -> None:
+) -> Optional[EntryBoundViolation]:
     """
     Begrenzt die Einträge einer ``tool_choice``-Teilmenge, *bevor* sie ausgewertet wird.
 
@@ -1353,14 +1387,16 @@ def limit_tool_choice_subset(
     Sie lebt hier, weil die Struktur der Angabe hierher gehört: der Request-Guard
     liest die Rohschlüssel nicht selbst, er wendet nur die HTTP-Grenzen an.
 
-    Raises:
-        ToolChoiceError: 400, wenn die Eintragszahl oder ein Eintrag zu groß ist.
+    Returns:
+        ``None``, wenn die Teilmenge zulässig ist, sonst die benannte Verletzung.
+        Es wird **nicht** geworfen: diese Prüfung ist kein Toolwahl-Vertrag, und
+        der Aufrufer entscheidet über die HTTP-Abbildung.
     """
     if not isinstance(body, Mapping):
-        return
+        return None
     choice = body.get("tool_choice")
     if not isinstance(choice, Mapping):
-        return
+        return None
 
     entries: Optional[list[Any]] = None
     path = ""
@@ -1372,27 +1408,37 @@ def limit_tool_choice_subset(
         entries = choice["tools"]
         path = "tool_choice.tools"
     if entries is None:
-        return
+        return None
 
     if len(entries) > max_entries:
-        raise unsupported_tool_choice(
-            f"{path} declares {len(entries)} entries, which exceeds the limit of "
-            f"{max_entries}; the subset is rejected instead of being truncated"
+        return EntryBoundViolation(
+            status=413,
+            message=(
+                f"{path} declares {len(entries)} entries, which exceeds the limit of "
+                f"{max_entries}; the subset is rejected instead of being truncated"
+            ),
         )
 
     for index, entry in enumerate(entries):
         entry_path = f"{path}[{index}]"
         if not isinstance(entry, Mapping):
-            raise unsupported_tool_choice(
-                f"{entry_path} must be {_TYPE_LABELS[Mapping]}; expected one tool "
-                f"declaration, got {type(entry).__name__}"
+            return EntryBoundViolation(
+                status=422,
+                message=(
+                    f"{entry_path} must be {_TYPE_LABELS[Mapping]}; expected one tool "
+                    f"declaration, got {type(entry).__name__}"
+                ),
             )
         size = len(json.dumps(entry, ensure_ascii=False, default=str))
         if size > max_schema_chars:
-            raise unsupported_tool_choice(
-                f"{entry_path} is {size} characters, which exceeds the limit of "
-                f"{max_schema_chars}; the subset is rejected instead of being truncated"
+            return EntryBoundViolation(
+                status=413,
+                message=(
+                    f"{entry_path} is {size} characters, which exceeds the limit of "
+                    f"{max_schema_chars}; the subset is rejected instead of being truncated"
+                ),
             )
+    return None
 
 
 def normalize_tool_choice(

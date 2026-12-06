@@ -143,7 +143,9 @@ Außerhalb dieses Moduls liest kein Codepfad die Rohschlüssel: `app.py` und `re
 | `{"type": "allowed_tools", "mode", "tools"}` (flach) | top: `type`, `mode`, `tools`; `tools[i]`: `type`, `function`, `name` (+ geduldet: `description`, `parameters`, `strict`); `tools[i].function`: `name` (+ geduldet) |
 | `{"allowed_tools": {…}}` (verschachtelt) | top: `allowed_tools`, `type`; `allowed_tools`: `mode`, `tools`; `allowed_tools.tools[i]`: `type`, `function`, `name` (+ geduldet: `description`, `parameters`, `strict`); `….tools[i].function`: `name` (+ geduldet) |
 
-Ein `function`/`name`-Schlüssel ohne brauchbaren Namen deklariert nichts — er ist deshalb **kein** fremder Schlüssel, sondern ein `400` mit Pfad und erwartetem Typ (uninterpretierbar ist niemals „nichts deklariert").
+Ein `function`/`name`-Schlüssel ohne brauchbaren Namen deklariert nichts — er ist deshalb **kein** fremder Schlüssel, sondern ein `400` mit Pfad und erwartetem Typ (uninterpretierbar ist niemals „nichts deklariert"). Die Duldung ist dabei **eng**: sie gilt nur für die degenerierte Form `{"name": ""}`. Ein `function`-Objekt mit leerem Namen, das *weitere* Schlüssel trägt (`{"type":"auto","function":{"name":"","junk":[1]}}`), ist ein `400`, das den Pfad des ersten Fremdschlüssels (`function.junk`) nennt — ein geduldetes, aber nicht interpretiertes Objekt darf keine Angabe schmuggeln.
+
+**Der `type` eines Tool-Eintrags ist aufgezählt.** Fehlt er, ist der Eintrag eine Funktions-Deklaration. Steht er da, muss er `function` sein (`strip` + `lower`, also ist `FUNCTION` ebenfalls zulässig). Jeder andere Wert — auch ein hosted Typ wie `web_search`/`file_search` — ist ein `400` mit Pfad `allowed_tools.tools[i].type` bzw. `tools[i].type`; hosted Typen bekommen dieselbe eigene Meldung wie der Top-Level `type`. Das gilt in **beiden** `allowed_tools`-Formen und ist der Punkt, an dem eine benannte hosted Tool-Deklaration scheitert (nicht erst beim Namen).
 
 Durchgesetztes Verhalten je Wahl:
 
@@ -272,6 +274,8 @@ Das Modul [`academicai/request_guards.py`](../../academicai/request_guards.py) k
 - **Struktur- & Schema-Validierung (`validate_chat_request_body`):**
   - **422 Unprocessable Entity:** Nicht-Dict-Payloads, fehlendes oder leeres `model`, `model` > 200 Zeichen, fehlende/leere `messages`-Liste, nicht-objektbasierte Messages, fehlende/leere Message-Rollen, nicht-listenbasierte Tools/Functions, ungültige Tool-Objekte oder nicht serialisierbare Tools.
   - **413 Payload Too Large:** Nachrichtenanzahl > `MAX_MESSAGES`, extrahierter Plain-Text pro Nachricht > `MAX_MESSAGE_TEXT_CHARS`, Tool-Anzahl > `MAX_TOOLS`, serialisiertes Tool-Schema > `MAX_TOOL_SCHEMA_CHARS`.
+  - **`tool_choice`-Teilmenge (`validate_tool_choice_declaration` → `limit_tool_choice_subset`):** Die Einträge unter `tool_choice.allowed_tools.tools` bzw. flach `tool_choice.tools` unterliegen **denselben** Grenzen wie `tools` — mehr als `MAX_TOOLS` Einträge oder ein Eintrag über `MAX_TOOL_SCHEMA_CHARS` ist `413` (wie zu viele `tools`), ein Nicht-Objekt-Eintrag ist `422` (wie ein fehlerhaftes Tool-Schema). Die Prüfung läuft **vor** jeder Auswertung der Toolwahl, damit ein großer Body nicht erst die Deklaration traversiert. Der Status kommt aus einem typisierten `EntryBoundViolation`, nicht aus Meldungstext.
+  - **Traversierungsbudget (`_TraversalBudget`):** Die Deklarationsprüfung selbst ist auf 512 Knoten und 16 Ebenen begrenzt. Eine Überschreitung ist ein `400` mit Pfad und Grenze — nie ein `RecursionError`, nie stilles Abschneiden. Heute von keinem Client erreichbar: die Tabelle verschachtelt höchstens vier Ebenen, und `parameters` wird nie betreten.
 
 ### In-Memory Rate Limiting & Bucket Sweep TTL
 - **Zustandsspeicher (`_rate_limit_buckets`):**

@@ -1710,30 +1710,175 @@ def _subset_body(entries: int, depth: int) -> dict:
     return {"allowed_tools": {"mode": "auto", "tools": tools}}
 
 
+def _translate_guard_and_time(raw: Any, body: dict) -> tuple[float, dict, Any]:
+    """
+    Guard + translate one of the review's bodies, returning (seconds, guard, outcome).
+
+    ``guard`` is ``{"accepted": True}`` or ``{"rejected": <status>}``. This mirrors
+    :file:`probe_major1_before_after.py` in the run directory, so the numbers the
+    evidence file records are the numbers this test asserts on.
+    """
+    import time
+
+    from academicai.request_guards import validate_chat_request_body
+
+    started = time.perf_counter()
+    try:
+        validate_chat_request_body(body)
+        guard = {"accepted": True}
+    except Exception as exc:  # noqa: BLE001
+        guard = {"rejected": getattr(exc, "status_code", "?")}
+    try:
+        outcome = MODULE.canonical_tool_choice(raw)
+    except RecursionError:  # pragma: no cover - the defect this test forbids
+        outcome = "RecursionError"
+    except AcademicAIError as exc:
+        outcome = exc
+    return time.perf_counter() - started, guard, outcome
+
+
+def test_j_the_required_groups_are_never_deeper_than_one_level():
+    """
+    The structural bound behind the cheap path, proven from the table itself.
+
+    :func:`_declared_paths` reads only direct keys (plus ``function.name``), which
+    is correct *only because* every ``required`` group is a set of at most one dot.
+    This test proves that invariant over ``TOOL_CHOICE_FORMS`` instead of asserting
+    it in prose: if a future row requires ``parameters.properties.name``, the cheap
+    reader would silently stop honouring it, so the suite must fail here first.
+    """
+    deepest = 0
+    for row in rows():
+        for scope, groups in (row_field(row, "required") or {}).items():
+            for group in groups:
+                assert group, f"row {form_id(row)!r} at {scope!r} declares an empty group"
+                for path in group:
+                    assert isinstance(path, str) and path, (
+                        f"row {form_id(row)!r} at {scope!r} declares a non-path {path!r}"
+                    )
+                    segments = path.split(".")
+                    deepest = max(deepest, len(segments))
+                    assert len(segments) <= 2, (
+                        f"row {form_id(row)!r} at {scope!r} requires the path {path!r}; the "
+                        "direct-key reader reads at most `key` or `function.name`, so a deeper "
+                        "requirement would be ignored silently"
+                    )
+                    if len(segments) == 2:
+                        assert segments[0] == "function", (
+                            f"row {form_id(row)!r} requires {path!r}; the direct-key reader only "
+                            "descends one level, and only into `function`"
+                        )
+
+    assert deepest == 2, (
+        f"the deepest required path is {deepest} segments; the two-spelling name rule "
+        "(`function.name` or `name`) is what makes the second level necessary"
+    )
+
+
+def test_j_the_declared_paths_helper_reads_only_direct_keys():
+    """
+    Pin the shape of the helper at source level: no call that could recurse.
+
+    The availability defect was a *recursive* helper. A behavioural timing test can
+    be satisfied by a recursion that happens to be fast; this one forbids the
+    recursion outright, so the quadratic class cannot come back by accident.
+    """
+    source = ast.parse(Path(MODULE.__file__).read_text(encoding="utf-8"))
+    functions = module_functions(source)
+    helper = "_declared_paths"
+    assert helper in functions, (
+        f"{helper} is the direct-key reader; if it was renamed, update this pin rather than "
+        "dropping the guarantee"
+    )
+
+    own_calls = [
+        node.func.id
+        for node in own_nodes(functions[helper])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    assert helper not in own_calls, (
+        f"{helper} calls itself; the quadratic traversal is back. A required group is at most "
+        "`key` or `function.name`, so no recursion is needed"
+    )
+    assert "isinstance" in own_calls and "_declares_name" in own_calls, (
+        f"{helper} does not look like the direct-key reader any more: calls {own_calls}"
+    )
+
+
 @pytest.mark.parametrize("entries", [20, 40])
 def test_j_deeply_nested_parameters_are_interpreted_in_constant_time(entries):
     """
     The review's own bodies must be fast, not merely correct.
 
-    Before the fix: 20 entries -> 15.9 s, 40 -> 35.0 s, measured. A generous
-    ceiling is used on purpose: this is a regression guard against quadratic
-    blow-up, not a benchmark. A machine 20x slower than the one that measured the
-    defect still passes; the defect itself would not.
+    Measured before the fix on this tree: 20 entries -> 12.6 s, 40 -> 25.6 s
+    (the review measured 15.9 s / 35.0 s on its own machine). After the fix both
+    are ~0.001 s. A generous ceiling is used on purpose: this is a regression
+    guard against quadratic blow-up, not a benchmark.
     """
-    import time
-
     probe = _subset_body(entries, depth=300)
-    started = time.perf_counter()
-    translated = _translate_uncopied(probe)
-    elapsed = time.perf_counter() - started
+    body = {
+        "model": "gpt-5-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [],
+        "tool_choice": probe,
+    }
+    elapsed, guard, outcome = _translate_guard_and_time(probe, body)
 
-    assert translated.mode == "allowed"
-    assert len(translated.allowed_names) == entries
+    assert guard.get("accepted") is True, f"a legal {entries}-entry subset was refused: {guard}"
+    assert not isinstance(outcome, Exception), outcome
+    assert outcome.mode == "allowed"
+    assert len(outcome.allowed_names) == entries
     assert elapsed < 1.0, (
-        f"translating {entries} entries with 300-deep parameters took {elapsed:.3f}s; the "
-        "review measured 15.9s/35.0s for exactly these bodies before the fix. The declared "
+        f"guard + translate of {entries} entries with 300-deep parameters took {elapsed:.3f}s; "
+        "the review measured 15.9s/35.0s for exactly these bodies before the fix. The declared "
         "paths are being traversed recursively again"
     )
+
+
+def test_j_the_80_entry_review_body_is_refused_by_the_guard_not_interpreted():
+    """
+    The worst review body (80 entries, 300-deep, 993 KB) is refused up front.
+
+    Before the fix the guard accepted it and evaluation took 39.5 s here (48.4 s
+    in the review). Now the entry ceiling fires first: a `413` naming path, count
+    and limit, in milliseconds -- the same status as for too many `tools`.
+    """
+    probe = _subset_body(80, depth=300)
+    body = {
+        "model": "gpt-5-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [],
+        "tool_choice": probe,
+    }
+    elapsed, guard, _outcome = _translate_guard_and_time(probe, body)
+
+    assert guard.get("rejected") == 413, (
+        f"the 80-entry subset was not refused with 413 by the guard: {guard}"
+    )
+    assert elapsed < 1.0, f"the guard took {elapsed:.3f}s to refuse the 80-entry body"
+
+
+def test_j_the_depth_900_review_body_no_longer_recurses():
+    """
+    Depth 900 used to be an immediate ``RecursionError``; now it is simply fast.
+
+    ``parameters`` is never entered, so its depth is irrelevant to this
+    translator -- the honest contract, and the reason no depth rejection is
+    needed for it.
+    """
+    probe = _subset_body(20, depth=900)
+    body = {
+        "model": "gpt-5-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [],
+        "tool_choice": probe,
+    }
+    elapsed, _guard, outcome = _translate_guard_and_time(probe, body)
+
+    assert not isinstance(outcome, str), f"depth 900 still raises {outcome}"
+    assert not isinstance(outcome, Exception), outcome
+    assert outcome.mode == "allowed"
+    assert elapsed < 1.0, f"depth 900 took {elapsed:.3f}s; it must not be traversed"
 
 
 def test_j_extreme_depth_in_parameters_is_accepted_and_fast():
@@ -1811,8 +1956,9 @@ def test_j_the_request_guard_rejects_an_oversized_subset_before_interpretation(e
     The subset entries get the same ceiling as `tools`, and it fires first.
 
     Review MAJOR-1: `validate_chat_request_body` bounded only `tools`, so 80
-    entries under a 2 MB body limit cost 48 s. The guard must now answer 413
-    without the declaration ever being interpreted.
+    entries under a 2 MB body limit cost 48 s. The guard now answers `413` -- the
+    same status as for too many `tools` -- naming path, count and limit, without
+    the declaration ever being interpreted.
     """
     from fastapi import HTTPException
 
@@ -1836,6 +1982,45 @@ def test_j_the_request_guard_rejects_an_oversized_subset_before_interpretation(e
     assert str(entries) in detail, f"the rejection does not name the count: {detail}"
 
 
+def test_j_a_size_violation_is_413_and_a_non_object_entry_is_422():
+    """
+    The two statuses the guard produces, pinned at their own seam.
+
+    The status comes from a typed violation, not from matching message text: a
+    size limit is the same class of answer as for `tools` (413), a non-object entry
+    is the same schema error (422).
+    """
+    from academicai.tool_choice_enforcement import limit_tool_choice_subset
+
+    legal = limit_tool_choice_subset(
+        {"tool_choice": {"allowed_tools": {"mode": "auto", "tools": [{"name": "a"}]}}},
+        max_entries=64,
+        max_schema_chars=100_000,
+    )
+    assert legal is None, legal
+
+    too_big = limit_tool_choice_subset(
+        {"tool_choice": {"allowed_tools": {"mode": "auto", "tools": [{"name": "a"}]}}},
+        max_entries=64,
+        max_schema_chars=4,
+    )
+    assert too_big is not None and too_big.status == 413, too_big
+
+    not_an_object = limit_tool_choice_subset(
+        {"tool_choice": {"allowed_tools": {"mode": "auto", "tools": ["nope"]}}},
+        max_entries=64,
+        max_schema_chars=100_000,
+    )
+    assert not_an_object is not None and not_an_object.status == 422, not_an_object
+
+    too_many = limit_tool_choice_subset(
+        {"tool_choice": {"allowed_tools": {"mode": "auto", "tools": [{"name": "a"}] * 65}}},
+        max_entries=64,
+        max_schema_chars=100_000,
+    )
+    assert too_many is not None and too_many.status == 413, too_many
+
+
 def test_j_the_request_guard_still_accepts_a_legal_subset():
     """Non-vacuity: the new guard must not reject a normal subset."""
     from academicai.request_guards import validate_chat_request_body
@@ -1847,6 +2032,180 @@ def test_j_the_request_guard_still_accepts_a_legal_subset():
         "tool_choice": _subset_body(3, depth=2),
     }
     validate_chat_request_body(body)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# The guard must be wired into BOTH routes and pinned there
+# ---------------------------------------------------------------------------
+#
+# Review F4: five single-line mutations of the guard survived the suite --
+# including removing the call from the Responses route entirely. The claim "wired
+# into both routes" was true but unpinned. These tests drive the actual ASGI
+# routes, so a missing call or a swapped status code fails here.
+
+
+@pytest.fixture()
+def guarded_client(monkeypatch):
+    """An app client whose upstream is never reached (the guard must fire first)."""
+    import academicai.app as app_module
+    from fastapi.testclient import TestClient
+
+    attempted: list[str] = []
+
+    def refuse(*args, **kwargs):  # noqa: ANN002, ANN003
+        attempted.append("upstream")
+        raise AssertionError("the upstream was called; the guard did not fire first")
+
+    monkeypatch.setattr(app_module, "execute_completion", refuse, raising=False)
+    client = TestClient(app_module.app)
+    headers = {"Authorization": f"Bearer {app_module.API_KEY}"}
+    return client, headers, attempted
+
+
+def _posted_tool_choice(client, headers, route: str, choice: dict):
+    """POST a chat or responses request with ``choice`` and return the response."""
+    if route == "chat":
+        payload = {
+            "model": "gpt-5-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [],
+            "tool_choice": choice,
+        }
+        return client.post("/v1/chat/completions", headers=headers, json=payload)
+    payload = {"model": "gpt-5-mini", "input": "hi", "tool_choice": choice}
+    return client.post("/v1/responses", headers=headers, json=payload)
+
+
+@pytest.mark.parametrize("route", ["chat", "responses"])
+def test_k_an_oversized_subset_is_413_on_both_routes(route, guarded_client):
+    """
+    65 entries must be refused by the guard, on both routes, before any upstream call.
+
+    The status is 413 -- the same answer a client gets for too many `tools`, because
+    it is the same class of limit. This is not the tool-choice 400: an oversized
+    subset is a size problem, not an uninterpretable choice.
+    """
+    client, headers, attempted = guarded_client
+    response = _posted_tool_choice(client, headers, route, _subset_body(65, depth=2))
+    assert response.status_code == 413, (
+        f"{route} returned {response.status_code} for 65 subset entries; expected the guard's "
+        f"413 (body: {response.text[:200]})"
+    )
+    assert "allowed_tools.tools" in response.text, response.text[:200]
+    assert not attempted, "the guard did not fire before the upstream call"
+
+
+@pytest.mark.parametrize("route", ["chat", "responses"])
+def test_k_a_non_object_entry_is_422_on_both_routes(route, guarded_client):
+    """
+    A non-object entry is a schema error (422), not a size error.
+
+    Same class as a malformed entry under `tools`: the shape is wrong, so the
+    answer is 422 and names the entry path.
+    """
+    client, headers, attempted = guarded_client
+    choice = {"allowed_tools": {"mode": "auto", "tools": ["not-an-object"]}}
+    response = _posted_tool_choice(client, headers, route, choice)
+    assert response.status_code == 422, (
+        f"{route} returned {response.status_code} for a non-object entry; expected 422 "
+        f"(body: {response.text[:200]})"
+    )
+    assert "tools[0]" in response.text, response.text[:200]
+    assert not attempted, "the guard did not fire before the upstream call"
+
+
+@pytest.mark.parametrize("route", ["chat", "responses"])
+def test_k_an_oversized_entry_is_413_on_both_routes(route, guarded_client):
+    """
+    One entry above ``MAX_TOOL_SCHEMA_CHARS`` is refused, not silently accepted.
+
+    The real configured limit is used (no monkeypatch): ``_get_limit`` prefers the
+    ``server`` re-export over ``academicai.config``, so patching only ``config``
+    would leave the bound unpinned while looking like a limit test.
+    """
+    from academicai.config import MAX_TOOL_SCHEMA_CHARS
+
+    client, headers, attempted = guarded_client
+    big = {
+        "allowed_tools": {
+            "mode": "auto",
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "alpha"},
+                    "description": "x" * (MAX_TOOL_SCHEMA_CHARS + 1),
+                }
+            ],
+        }
+    }
+    response = _posted_tool_choice(client, headers, route, big)
+    assert response.status_code == 413, (
+        f"{route} returned {response.status_code} for an oversized entry; expected 413 "
+        f"(body: {response.text[:200]})"
+    )
+    assert str(MAX_TOOL_SCHEMA_CHARS) in response.text, response.text[:200]
+    assert not attempted, "the guard did not fire before the upstream call"
+
+
+@pytest.mark.parametrize("route", ["chat", "responses"])
+def test_k_exactly_the_limit_is_still_accepted(route, guarded_client):
+    """The bound is inclusive: 64 entries pass the bound (the limit is not off by one)."""
+    client, headers, attempted = guarded_client
+    response = _posted_tool_choice(client, headers, route, _subset_body(64, depth=1))
+    assert "exceeds the limit" not in response.text, (
+        f"{route} rejected exactly 64 entries at the bound; the limit is off by one "
+        f"(body: {response.text[:200]})"
+    )
+
+
+def test_k_the_flat_subset_is_bounded_too(guarded_client):
+    """The flat form (`tool_choice.tools`) gets the same bound as the nested one."""
+    client, headers, attempted = guarded_client
+    choice = {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [
+            {"type": "function", "function": {"name": f"t{index}"}} for index in range(65)
+        ],
+    }
+    response = _posted_tool_choice(client, headers, "chat", choice)
+    assert response.status_code == 413, (
+        f"the flat subset was not bounded: {response.status_code} (body: {response.text[:200]})"
+    )
+    assert "exceeds the limit" in response.text, response.text[:200]
+    assert not attempted, "the guard did not fire before the upstream call"
+
+
+def test_j_the_request_guard_rejects_an_oversized_subset_entry_by_size():
+    """
+    The per-entry size check, not only the count (dispatch MAJOR-1 point 3).
+
+    A single entry is as large as ``MAX_TOOL_SCHEMA_CHARS`` allows, which has no
+    relation to how many entries there are. The guard must measure it, again
+    before any traversal.
+    """
+    from academicai.config import MAX_TOOL_SCHEMA_CHARS
+    from academicai.request_guards import validate_chat_request_body
+    from fastapi import HTTPException
+
+    oversized = {
+        "type": "function",
+        "function": {"name": "alpha", "description": "x" * (MAX_TOOL_SCHEMA_CHARS + 1)},
+    }
+    body = {
+        "model": "gpt-5-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [],
+        "tool_choice": {"type": "allowed_tools", "tools": [oversized]},
+    }
+    with pytest.raises(HTTPException) as raised:
+        validate_chat_request_body(body)
+    assert raised.value.status_code == 413, raised.value.status_code
+    message = str(raised.value.detail)
+    assert "tools[0]" in message, f"the entry path is missing: {message}"
+    assert str(MAX_TOOL_SCHEMA_CHARS) in message, (
+        f"the size limit is missing from the message: {message}"
+    )
 
 
 def test_j_a_hosted_type_in_a_tool_entry_is_a_named_400():

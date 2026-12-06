@@ -18,6 +18,7 @@ from typing import Any, Optional
 from fastapi import HTTPException, Request
 
 import academicai.config as config
+from academicai.errors import AcademicAIError
 
 log = logging.getLogger("proxy")
 
@@ -199,27 +200,25 @@ def validate_tool_choice_declaration(
     HTTP-Grenzen an.
 
     Raises:
-        HTTPException(413): Wenn die Eintragszahl oder ein Eintrag zu groß ist.
-        HTTPException(422): Wenn ein Eintrag kein Objekt ist.
+        HTTPException: ``413``, wenn die Eintragszahl oder ein Eintrag zu groß ist
+        -- dieselbe Antwort wie für ``tools``, damit ein Client beide Grenzen
+        gleich behandelt. ``422``, wenn ein Eintrag kein Objekt ist.
     """
-    from academicai.errors import BadRequestError
+    from fastapi import HTTPException
+
     from academicai.tool_choice_enforcement import limit_tool_choice_subset
 
-    try:
-        limit_tool_choice_subset(
-            body,
-            max_entries=int(_get_limit("MAX_TOOLS", max_entries)),
-            max_schema_chars=int(
-                _get_limit("MAX_TOOL_SCHEMA_CHARS", max_schema_chars)
-            ),
+    violation = limit_tool_choice_subset(
+        body,
+        max_entries=int(_get_limit("MAX_TOOLS", max_entries)),
+        max_schema_chars=int(_get_limit("MAX_TOOL_SCHEMA_CHARS", max_schema_chars)),
+    )
+    if violation is not None:
+        log.warning(
+            f"Validation rejected ({violation.status}): tool_choice subset rejected: "
+            f"{violation.message}"
         )
-    except BadRequestError as exc:
-        message = str(exc)
-        # Ein nicht-objektförmiger Eintrag ist ein Schemafehler (422); eine
-        # überschrittene Grenze ist ein Größenfehler (413) -- wie bei `tools`.
-        status = 422 if "must be a JSON object" in message else 413
-        log.warning(f"Validation rejected ({status}): tool_choice subset rejected")
-        raise HTTPException(status_code=status, detail=message) from exc
+        raise HTTPException(status_code=violation.status, detail=violation.message)
 
 
 def validate_responses_request_body(

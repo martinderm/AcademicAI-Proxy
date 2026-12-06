@@ -19,7 +19,7 @@ returns exactly one canonical state with the attributes
 
     mode, single_name, allowed_names, parallel_ok, requires_call
 
-or raises a ``400`` naming the conflict. It is the only place that reads the raw
+or raises a ``400`` naming the conflict. It is the only place that *interprets* the raw
 client keys ``type`` / ``allowed_tools`` / ``function`` / ``name`` / ``mode``.
 ``academicai/app.py`` and ``academicai/responses.py`` consume only that state.
 
@@ -1401,7 +1401,26 @@ def first_parameter(node: ast.AST) -> str:
     return params[0].arg if params else ""
 
 
-def raw_receivers_for(node: ast.AST) -> frozenset[str]:
+def reachable_functions(functions: dict[str, ast.AST], entries: list[str]) -> set[str]:
+    """``entries`` plus everything they reach through direct calls, transitively."""
+    reached: set[str] = set()
+    pending = list(entries)
+    while pending:
+        name = pending.pop()
+        if name in reached or name not in functions:
+            continue
+        reached.add(name)
+        for child in own_nodes(functions[name]):
+            if isinstance(child, ast.Call):
+                callee = child.func
+                if isinstance(callee, ast.Name):
+                    pending.append(callee.id)
+                elif isinstance(callee, ast.Attribute):
+                    pending.append(callee.attr)
+    return reached
+
+
+def raw_receivers_for() -> frozenset[str]:
     """
     Names under which a function can hold a *client tool choice*.
 
@@ -1409,12 +1428,13 @@ def raw_receivers_for(node: ast.AST) -> frozenset[str]:
     keys of tool *definitions* and message records, so only a recognisably
     choice-named parameter counts. Otherwise the guard flags unrelated request
     shapes and stops naming real offenders.
+
+    The honest limit of the *name-based* guards: they only see these names. A
+    reader that stores the declaration under any other name walks through them --
+    that is why the key-agnostic scans below exist, and why the docs say
+    "no read through the listed receiver names" rather than "no read at all".
     """
-    parameter = first_parameter(node)
-    receivers = {"tool_choice", "raw", "choice", "spec", "decision"}
-    if parameter in receivers:
-        receivers.add(parameter)
-    return frozenset(receivers)
+    return frozenset({"tool_choice", "raw", "choice", "spec", "decision", "body"})
 
 
 def raw_key_reads(node: ast.AST, receivers: frozenset[str]) -> set[str]:
@@ -1451,12 +1471,23 @@ def receiver_agnostic_raw_reads(node: ast.AST) -> set[str]:
     reader that renames its parameter (``payload.get("type")``) walks straight
     through it -- a mutation that survived the whole T1d suite. This scan is
     deliberately blunt: it flags *every* constant-key ``.get``/``[]`` on those
-    keys, whatever the variable is called, so a renamed reader cannot hide.
+    keys, whatever the variable is called.
 
     ``function`` and ``name`` are ordinary keys of tool *definitions* and message
     records, so this blunt form is only used where such shapes do not occur: in
     the emulation helpers that build a prompt from one choice value.
     """
+    return _agnostic_reads(node, RAW_CHOICE_KEYS)
+
+
+#: Keys that only a client *choice* declares. ``function``/``name``/``type`` are
+#: far too common to be scanned name-agnostically across a package (tool
+#: definitions and message records use them everywhere); these two are not.
+CHOICE_ONLY_KEYS = frozenset({"allowed_tools", "mode"})
+
+
+def _agnostic_reads(node: ast.AST, keys: frozenset[str]) -> set[str]:
+    """Constant-key ``.get``/``[]`` reads of ``keys`` on any name inside ``node``."""
     reads: set[str] = set()
     for child in ast.walk(node):
         if (
@@ -1465,16 +1496,35 @@ def receiver_agnostic_raw_reads(node: ast.AST) -> set[str]:
             and child.func.attr == "get"
             and child.args
             and isinstance(child.args[0], ast.Constant)
-            and child.args[0].value in RAW_CHOICE_KEYS
+            and child.args[0].value in keys
         ):
             reads.add(str(child.args[0].value))
         elif (
             isinstance(child, ast.Subscript)
             and isinstance(child.slice, ast.Constant)
-            and child.slice.value in RAW_CHOICE_KEYS
+            and child.slice.value in keys
         ):
             reads.add(str(child.slice.value))
     return reads
+
+
+def reachable_functions(functions: dict[str, ast.AST], entries: list[str]) -> set[str]:
+    """``entries`` plus everything they reach through direct calls, transitively."""
+    reached: set[str] = set()
+    pending = list(entries)
+    while pending:
+        name = pending.pop()
+        if name in reached or name not in functions:
+            continue
+        reached.add(name)
+        for child in own_nodes(functions[name]):
+            if isinstance(child, ast.Call):
+                callee = child.func
+                if isinstance(callee, ast.Name):
+                    pending.append(callee.id)
+                elif isinstance(callee, ast.Attribute):
+                    pending.append(callee.attr)
+    return reached
 
 
 def tree_functions(tree: ast.Module) -> dict[str, ast.AST]:
@@ -1538,8 +1588,7 @@ def test_h_app_and_responses_do_not_read_the_raw_choice_keys():
         assert path.exists(), f"{relative} is missing; the route guard cannot inspect it"
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for name, node in tree_functions(tree).items():
-            receivers = raw_receivers_for(node)
-            reads = raw_key_reads(node, receivers)
+            reads = raw_key_reads(node, raw_receivers_for())
             if reads:
                 offenders.append(f"{relative}:{name} reads {sorted(reads)}")
 
@@ -1549,50 +1598,79 @@ def test_h_app_and_responses_do_not_read_the_raw_choice_keys():
     )
 
 
-def test_h_no_other_package_module_reads_the_raw_choice_keys():
+def test_h_no_other_package_module_reads_a_choice_only_key():
     """
-    Extended to EVERY module under ``academicai/``, not only the two routes.
+    Every module under ``academicai/`` is scanned for the keys that only a client
+    *choice* declares.
 
-    The enforcement module owns the raw keys — its canonical function and the
-    helpers it delegates to. Every other module must consume the canonical state.
-    ``function`` / ``name`` are ordinary dictionary keys for tool *definitions*
-    and message records, so they are only counted on a receiver that is a client
-    *choice* (``tool_choice``/``raw``/``choice``/``spec``/``decision``); ``type``
-    is the shape of nearly every OpenAI object and is likewise only counted there.
-    That keeps the guard non-vacuous (it names real offenders) without flagging
-    unrelated request shapes.
+    This is the honest, non-vacuous package-wide claim. ``function`` / ``name`` /
+    ``type`` appear in tool definitions and message records everywhere, so a
+    name-agnostic scan for those would flag half the package; ``allowed_tools`` and
+    ``mode`` are declared by a tool choice and nothing else. A reader that renames
+    its variable therefore cannot hide from **this** scan, whichever module it
+    lives in.
+
+    The limits, stated rather than implied:
+    * ``type`` / ``function`` / ``name`` outside the enforcement module are only
+      covered through the choice-named receivers (see the route guard);
+    * attribute access (``getattr``), ``pop``/``setdefault``/``in`` and dynamic key
+      construction are not constant-key ``.get``/``[]`` reads and are not seen.
     """
     offenders: list[str] = []
     inspected: list[str] = []
+    enforcement_name = ENFORCEMENT_MODULE.name
 
     for path in sorted(ENFORCEMENT_MODULE.parent.glob("*.py")):
-        if path.name == ENFORCEMENT_MODULE.name:
-            continue
         inspected.append(path.name)
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        for name, node in tree_functions(tree).items():
-            reads = raw_key_reads(node, raw_receivers_for(node))
-            if reads:
+        functions = tree_functions(tree)
+
+        if path.name == enforcement_name:
+            # The enforcement module legitimately *interprets* the declaration;
+            # the companion tests name every reader it may have.
+            allowed = reachable_functions(functions, [CANONICAL_NAME]) | {
+                "limit_tool_choice_subset"
+            }
+        else:
+            allowed = set()
+
+        for name, node in functions.items():
+            reads = _agnostic_reads(node, CHOICE_ONLY_KEYS)
+            if reads and name not in allowed:
                 offenders.append(f"{path.name}:{name} reads {sorted(reads)}")
 
     assert inspected, "the package-wide guard found no modules to inspect"
     assert not offenders, (
-        "a module outside academicai/tool_choice_enforcement.py still interprets the raw "
-        "tool_choice keys instead of consuming the canonical state: " + "; ".join(offenders)
+        "a module reads a key that only a client tool_choice declares, without being the "
+        "named enforcement path: " + "; ".join(offenders)
+    )
+
+    # Non-vacuity: the scan must see a renamed reader when one exists.
+    probe = ast.parse("def probe(payload):\n    return payload.get('allowed_tools')\n")
+    assert _agnostic_reads(probe, CHOICE_ONLY_KEYS) == {"allowed_tools"}, (
+        "the package-wide scan is blind; it would not catch a renamed reader"
     )
 
 
-def test_h_enforcement_module_has_a_single_raw_key_reader():
+def test_h_the_enforcement_module_names_every_raw_reader():
     """
     Inside the enforcement module every raw-key reader is named and bounded.
 
-    The canonical path owns the declaration; ``limit_tool_choice_subset`` is the
-    single additional, explicitly named envelope reader (it bounds a hostile body
-    before interpretation). Anything else reading those keys is an unnamed third
-    path -- exactly the defect class six review rounds kept finding.
+    Two readers may exist: the canonical path and its delegated helpers, and
+    ``limit_tool_choice_subset``, which inspects the *envelope* of a subset so a
+    hostile body is refused before interpretation. Anything else reading those keys
+    is an unnamed third path -- exactly the defect class six review rounds kept
+    finding.
 
-    The honest limit: this pins **no unnamed reader**, not "exactly one". The
-    suite names the exemption instead of hiding it behind a wildcard.
+    Two mechanisms, two honest limits:
+    * the name-based pass sees every read through the listed receiver names,
+      including ``function``/``name``/``type``;
+    * the choice-only pass is name-agnostic, so it also sees a renamed receiver --
+      but only for ``allowed_tools``/``mode``.
+
+    So this test proves: no read through the listed names, and no name-agnostic read
+    of the two choice-only keys. It does **not** prove "exactly one reader", and the
+    suite does not claim it.
     """
     functions = tree_functions(ast.parse(ENFORCEMENT_MODULE.read_text(encoding="utf-8")))
     assert CANONICAL_NAME in functions, (
@@ -1600,39 +1678,31 @@ def test_h_enforcement_module_has_a_single_raw_key_reader():
         f"owner, so every branch keeps interpreting a different subset"
     )
 
-    # Helpers the canonical function reaches through direct calls are tolerated:
-    # a pure predicate it delegates to is not a second code path. The envelope
-    # reader is the one named exemption (see the companion test for its limit).
-    allowed_readers = delegated_functions(functions, CANONICAL_NAME) | {
+    allowed_readers = reachable_functions(functions, [CANONICAL_NAME]) | {
         "limit_tool_choice_subset"
     }
-    raw_receivers = frozenset(
-        {
-            "raw",
-            "choice",
-            "spec",
-            "body",
-            first_parameter(functions[CANONICAL_NAME]),
-        }
-    ) - {""}
-
-    offenders = [
-        f"{name} reads {sorted(reads)}"
-        for name, node in functions.items()
-        for reads in (raw_key_reads(node, raw_receivers),)
-        if reads and name not in allowed_readers
-    ]
+    raw_receivers = raw_receivers_for()
+    offenders: list[str] = []
+    for name, node in functions.items():
+        if name in allowed_readers:
+            continue
+        reads = raw_key_reads(node, raw_receivers)
+        reads |= _agnostic_reads(node, CHOICE_ONLY_KEYS)
+        if reads:
+            offenders.append(f"{name} reads {sorted(reads)}")
 
     assert not offenders, (
-        f"{ENFORCEMENT_MODULE.name} still interprets the raw client keys outside "
-        f"{CANONICAL_NAME}: " + "; ".join(offenders)
+        f"{ENFORCEMENT_MODULE.name} interprets the raw client keys outside the named "
+        f"readers: " + "; ".join(offenders)
     )
 
-    # Non-vacuity: one function must read the declaration *jointly*. A canonical
-    # that only ever looked at one key would reproduce the sequential defect.
-    joint = set()
-    for name in allowed_readers:
+    # Non-vacuity: the canonical path must read the declaration *jointly*. A
+    # canonical that only ever looked at one key would reproduce the sequential
+    # defect.
+    joint: set[str] = set()
+    for name in reachable_functions(functions, [CANONICAL_NAME]):
         joint |= raw_key_reads(functions[name], raw_receivers)
+        joint |= _agnostic_reads(functions[name], CHOICE_ONLY_KEYS)
     for group in ({"type"}, {"allowed_tools"}, {"function", "name"}):
         assert joint & group, (
             f"{CANONICAL_NAME} reads the client declaration without ever looking at "
@@ -1641,20 +1711,14 @@ def test_h_enforcement_module_has_a_single_raw_key_reader():
         )
 
 
-def test_h_the_enforcement_module_has_exactly_one_named_budget_reader():
+def test_h_the_named_envelope_reader_reads_only_the_subset_container():
     """
-    The one tolerated second reader inside the enforcement module, and its limit.
+    ``limit_tool_choice_subset`` may inspect the subset envelope, nothing else.
 
-    ``limit_tool_choice_subset`` looks at the *envelope* of a subset (how many
-    entries, how large each one) so the HTTP guard can reject a hostile body
-    before any interpretation starts. It is bounded by construction:
-
-    * it is the **only** function allowed to read a raw key besides the canonical
-      path, and it is named here, not merely tolerated by a wildcard;
-    * it reads at most the subset container itself -- never a choice *decision*.
-
-    This is the honest limit of the structural claim: the guard proves that no
-    *unnamed* reader exists, not that the module has exactly one reader in total.
+    It exists so the HTTP guard can refuse an oversized subset before the
+    declaration is interpreted (review MAJOR-1). It must not grow into a second
+    interpreter: no ``mode``, no ``function``/``name``/``type``. This is pinned
+    name-agnostically, so a local alias cannot hide a widening.
     """
     functions = tree_functions(ast.parse(ENFORCEMENT_MODULE.read_text(encoding="utf-8")))
     budget_reader = "limit_tool_choice_subset"
@@ -1663,33 +1727,10 @@ def test_h_the_enforcement_module_has_exactly_one_named_budget_reader():
         "instead of widening the exemption"
     )
 
-    allowed_readers = delegated_functions(functions, CANONICAL_NAME) | {budget_reader}
-    raw_receivers = frozenset(
-        {
-            "raw",
-            "choice",
-            "spec",
-            "body",
-            first_parameter(functions[CANONICAL_NAME]),
-            first_parameter(functions[budget_reader]),
-        }
-    ) - {""}
-
-    offenders = [
-        f"{name} reads {sorted(reads)}"
-        for name, node in functions.items()
-        for reads in (raw_key_reads(node, raw_receivers),)
-        if reads and name not in allowed_readers
-    ]
-    assert not offenders, (
-        "an unnamed function reads the raw client keys: " + "; ".join(offenders)
-    )
-
-    # The named envelope reader must not grow into a second interpreter.
-    envelope_reads = raw_key_reads(functions[budget_reader], raw_receivers)
-    assert envelope_reads <= {"allowed_tools"}, (
-        f"{budget_reader} reads {sorted(envelope_reads)}; it is allowed to inspect the subset "
-        "container only, never the choice decision itself"
+    reads = _agnostic_reads(functions[budget_reader], RAW_CHOICE_KEYS)
+    assert reads <= {"allowed_tools"}, (
+        f"{budget_reader} reads {sorted(reads)}; it may inspect the subset container only, "
+        "never a choice decision (mode/function/name/type)"
     )
 
 
@@ -1722,22 +1763,66 @@ def test_h_a_renamed_parameter_reader_in_the_emulation_helpers_is_caught():
         "vacuous"
     )
 
+    # Every function in the module is scanned name-agnostically. The only
+    # exceptions are the helpers that read a tool *definition* or an already
+    # parsed response -- they never receive a tool_choice. That allowlist is
+    # named, and the companion assertion proves none of them takes a tool_choice,
+    # so a renamed reader cannot hide by moving into one of them.
+    tool_definition_readers = {
+        "_format_param_type",
+        "_compact_tool_def",
+        "_normalize_tool_call_entry",
+        "parse_json_mode_response",
+        "parse_tool_calls",
+        "parse_tool_call",
+        "format_arbitrary_json_for_humans",
+        "build_tool_calls_response",
+        "build_tool_calls_sse_chunks",
+        "apply_post_tool_guard",
+    }
+    for name in sorted(tool_definition_readers):
+        assert name in functions, (
+            f"{name} is on the tool-definition allowlist but no longer exists; prune the list "
+            "instead of letting it drift"
+        )
+        receives = [arg.arg for arg in functions[name].args.args]
+        assert "tool_choice" not in receives, (
+            f"{name} takes a tool_choice but is allowlisted as a tool-definition reader; it "
+            "would hide a real reader"
+        )
+
+    # The entry points plus everything they reach. A renamed reader one hop away
+    # (E7: `_requires_tool_call` delegating to `_peek_type(value)`) is exactly as
+    # much a second interpreter as an inline one, and it survived the whole suite
+    # before this was pinned.
+    covered = reachable_functions(functions, choice_helpers)
+
     offenders = [
         f"{name} reads {sorted(reads)}"
-        for name in choice_helpers
+        for name in sorted(covered | set(functions))
         for reads in (receiver_agnostic_raw_reads(functions[name]),)
-        if reads
+        if reads and name not in tool_definition_readers
     ]
     assert not offenders, (
         "tool_emulation.py interprets the raw tool_choice keys instead of consuming the "
         "canonical state: " + "; ".join(offenders)
     )
 
-    # Non-vacuity: the scan must actually see a read when one exists. A guard that
-    # silently finds nothing everywhere proves nothing.
+    # Non-vacuity: the scan must see a renamed reader when one exists, and the
+    # call graph must actually include a delegate.
     probe = ast.parse("def probe(payload):\n    return payload.get('type')\n")
     probe_reads = receiver_agnostic_raw_reads(probe)
     assert probe_reads == {"type"}, (
         "the receiver-agnostic scan is blind to a renamed parameter; it would not catch the "
         f"mutation it exists for (saw {sorted(probe_reads)})"
+    )
+    delegate = ast.parse(
+        "def outer(tool_choice):\n"
+        "    return inner(tool_choice)\n"
+        "def inner(value):\n"
+        "    return value.get('type')\n"
+    )
+    delegate_functions = tree_functions(delegate)
+    assert "inner" in reachable_functions(delegate_functions, ["outer"]), (
+        "the call-graph walk does not follow a one-hop delegate; E7 would survive again"
     )

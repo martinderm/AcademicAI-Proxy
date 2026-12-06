@@ -1677,3 +1677,62 @@ def test_allowed_tools_choice_still_accepted_on_both_routes(client, upstream, ro
         names = [i["name"] for i in resp.json()["output"] if i["type"] == "function_call"]
     assert names == [ALPHA], names
 
+
+# ---------------------------------------------------------------------------
+# 18. Availability: an oversized `allowed_tools` subset is refused up front
+# ---------------------------------------------------------------------------
+
+
+def _oversized_subset_body(route: str, entries: int) -> dict:
+    """A route body whose ``tool_choice`` subset carries *entries* entries."""
+    choice = {
+        "type": "allowed_tools",
+        "tools": [
+            {"type": "function", "function": {"name": f"tool_{index}"}}
+            for index in range(entries)
+        ],
+    }
+    return _route_body(route, tools=[TOOL_ALPHA], tool_choice=choice)
+
+
+def _legal_subset_body(route: str) -> dict:
+    """A subset that names the very tool the request provides, so it must work."""
+    return _route_body(
+        route,
+        tools=[TOOL_ALPHA],
+        tool_choice={"type": "allowed_tools", "tools": [TOOL_ALPHA]},
+    )
+
+
+@pytest.mark.parametrize("route", ["chat", "responses"])
+def test_an_oversized_tool_choice_subset_is_rejected_before_any_upstream_call(
+    client, upstream, route
+):
+    """
+    Review MAJOR-1 on the real route: the guard answers, the model is never called.
+
+    ``validate_chat_request_body`` used to bound only ``tools``, so the entries of
+    ``tool_choice.allowed_tools.tools`` were unlimited and a sub-MB body could hold
+    the event loop for ~48 s. The refusal happens before the pipeline -- which the
+    captured upstream proves -- and answers ``413`` like any other size limit, not
+    the tool-choice ``400``: an oversized subset is a size problem, not an
+    uninterpretable choice.
+    """
+    capture = upstream(_tool_call_answer(ALPHA, {"query": "x"}))
+
+    resp = _post_route(client, route, _oversized_subset_body(route, entries=80))
+
+    assert resp.status_code == 413, (
+        f"{route} returned {resp.status_code} for 80 subset entries; expected 413 "
+        f"(body: {resp.text[:200]})"
+    )
+    assert "declares 80 entries" in resp.text, resp.text
+    assert "limit of 64" in resp.text, resp.text
+    assert not capture.calls, "an oversized subset still reached the backend"
+
+    # Non-vacuity: a subset under the ceiling still works on this route.
+    legal = upstream(_tool_call_answer(ALPHA, {"query": "x"}))
+    ok = _post_route(client, route, _legal_subset_body(route))
+    assert ok.status_code == 200, f"a legal subset was rejected: {ok.text}"
+    assert legal.calls, "the legal control never reached the backend"
+
