@@ -206,9 +206,17 @@ def _compact_tool_def(tool: dict) -> str:
 
 
 def _extract_specific_tool_name(tool_choice: Any) -> Optional[str]:
-    """Extrahiert den Tool-Namen, falls tool_choice ein bestimmtes Tool vorgibt."""
+    """Extrahiert den Tool-Namen, falls tool_choice ein bestimmtes Tool vorgibt.
+
+    Akzeptiert sowohl die rohe Client-Angabe als auch eine bereits normalisierte
+    :class:`academicai.tool_choice_enforcement.ToolChoiceDecision`.
+    """
     if not tool_choice:
         return None
+    # Bereits normalisierte Toolwahl (Spec T1): die Entscheidung kennt den Namen.
+    decision_name = getattr(tool_choice, "name", None)
+    if getattr(tool_choice, "mode", None) is not None:
+        return decision_name if isinstance(decision_name, str) and decision_name else None
     if isinstance(tool_choice, str):
         choice = tool_choice.strip()
         if choice.lower() not in ("auto", "none", "required"):
@@ -222,14 +230,40 @@ def _extract_specific_tool_name(tool_choice: Any) -> Optional[str]:
     return None
 
 
+def _is_tool_choice_decision(value: Any) -> bool:
+    """True, wenn ``value`` eine normalisierte Toolwahl (Spec T1) ist."""
+    return getattr(value, "mode", None) is not None and hasattr(value, "requires_call")
+
+
+def _requires_tool_call(tool_choice: Any) -> bool:
+    """True, wenn die Toolwahl mindestens einen Aufruf verlangt."""
+    if _is_tool_choice_decision(tool_choice):
+        return bool(tool_choice.requires_call)
+    return tool_choice == "required"
+
+
+def _allows_parallel_calls(tool_choice: Any) -> bool:
+    """False nur bei explizitem ``parallel_tool_calls: false``."""
+    if _is_tool_choice_decision(tool_choice):
+        return bool(tool_choice.allows_parallel)
+    return True
+
+
 def build_json_mode_system_prompt(tools: list, tool_choice: Any = None) -> str:
-    """Baut den vollstaendigen System-Prompt fuer JSON-Mode Tool-Emulation mit tool_choice-Unterstuetzung."""
+    """
+    Baut den vollstaendigen System-Prompt fuer JSON-Mode Tool-Emulation mit tool_choice-Unterstuetzung.
+
+    ``tool_choice`` akzeptiert die rohe Client-Angabe sowie eine bereits
+    normalisierte :class:`academicai.tool_choice_enforcement.ToolChoiceDecision`.
+    Unter ``none`` wird dieser Prompt gar nicht erst erzeugt -- der reine
+    Textpfad sendet weder Katalog noch JSON-Huelle.
+    """
     tool_lines = [_compact_tool_def(t) for t in tools if _compact_tool_def(t)]
     tool_list = "\n".join(tool_lines) if tool_lines else "(none)"
     prompt = _TOOL_SYSTEM_TEMPLATE.format(tool_list=tool_list)
 
     specific_tool = _extract_specific_tool_name(tool_choice)
-    if tool_choice == "required":
+    if _requires_tool_call(tool_choice) and not specific_tool:
         prompt += (
             "\n\nCRITICAL INSTRUCTION - MANDATORY TOOL CALL:\n"
             "A tool call is MANDATORY for this request. You are FORBIDDEN from responding with "
@@ -246,6 +280,13 @@ def build_json_mode_system_prompt(tools: list, tool_choice: Any = None) -> str:
             "\n\nCRITICAL INSTRUCTION - NO TOOL CALLS:\n"
             "You MUST NOT call any tools. You MUST respond with "
             '{"action": "respond", "content": "<your answer>"}.'
+        )
+
+    if not _allows_parallel_calls(tool_choice):
+        prompt += (
+            "\n\nCRITICAL INSTRUCTION - SINGLE TOOL CALL ONLY:\n"
+            "Emit at most ONE tool call. The multi-call format "
+            '{"action": "tool_calls", "calls": [...]} is rejected for this request.'
         )
 
     return prompt
@@ -265,7 +306,7 @@ def inject_tools_into_messages(messages: list, tools: list, tool_choice: Any = N
     prompt = build_json_mode_system_prompt(tools, tool_choice=tool_choice)
 
     specific_tool = _extract_specific_tool_name(tool_choice)
-    if tool_choice == "required":
+    if _requires_tool_call(tool_choice) and not specific_tool:
         reminder_content = 'Respond with a JSON tool call as specified above. A tool call is mandatory; {"action": "respond"} is forbidden.'
     elif specific_tool:
         reminder_content = f'Respond with a JSON tool call calling tool "{specific_tool}". You MUST call this specific tool; {{"action": "respond"}} is forbidden.'
