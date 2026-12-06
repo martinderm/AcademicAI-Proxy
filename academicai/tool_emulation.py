@@ -205,65 +205,111 @@ def _compact_tool_def(tool: dict) -> str:
     return f"- {name}({param_str}){desc_str}"
 
 
-def _extract_specific_tool_name(tool_choice: Any) -> Optional[str]:
-    """Extrahiert den Tool-Namen, falls tool_choice ein bestimmtes Tool vorgibt.
-
-    Akzeptiert sowohl die rohe Client-Angabe als auch eine bereits normalisierte
-    :class:`academicai.tool_choice_enforcement.ToolChoiceDecision`.
+def _canonical_state(value: Any) -> Optional[Any]:
     """
-    if not tool_choice:
+    Der kanonische Zustand von ``value``, wenn ``value`` bereits einer ist.
+
+    Zwei zulässige Formen -- und nur diese beiden:
+
+      * :class:`academicai.tool_choice_enforcement.CanonicalToolChoice` (der Zustand)
+      * :class:`academicai.tool_choice_enforcement.ToolChoiceDecision` (der Adapter
+        auf denselben Zustand, den ``app.py`` weiterreicht)
+
+    Eine rohe Client-Angabe (String, Dict) ist **kein** Zustand und wird hier
+    bewusst nicht ausgelegt: die Emulation liest den Namen aus dem kanonischen
+    Zustand, statt ``function``/``name`` ein zweites Mal zu interpretieren.
+    """
+    from academicai.tool_choice_enforcement import CanonicalToolChoice
+
+    if isinstance(value, CanonicalToolChoice):
+        return value
+    mode = getattr(value, "mode", None)
+    if not isinstance(mode, str) or not hasattr(value, "requires_call"):
         return None
-    # Bereits normalisierte Toolwahl (Spec T1): die Entscheidung kennt den Namen.
-    decision_name = getattr(tool_choice, "name", None)
-    if getattr(tool_choice, "mode", None) is not None:
-        return decision_name if isinstance(decision_name, str) and decision_name else None
-    if isinstance(tool_choice, str):
-        choice = tool_choice.strip()
-        if choice.lower() not in ("auto", "none", "required"):
-            return choice
-    elif isinstance(tool_choice, dict):
-        fn = tool_choice.get("function")
-        if isinstance(fn, dict) and fn.get("name"):
-            return str(fn["name"]).strip()
-        if tool_choice.get("name"):
-            return str(tool_choice["name"]).strip()
-    return None
+    # Adapter (ToolChoiceDecision): derselbe normalisierte Zustand, nur anders benannt.
+    return CanonicalToolChoice(
+        mode=mode,
+        single_name=getattr(value, "name", None) or None,
+        allowed_names=tuple(getattr(value, "allowed_names", ()) or ()),
+        parallel_ok=bool(getattr(value, "allows_parallel", True)),
+        requires_call=bool(getattr(value, "requires_call", False)),
+    )
 
 
-def _is_tool_choice_decision(value: Any) -> bool:
-    """True, wenn ``value`` eine normalisierte Toolwahl (Spec T1) ist."""
-    return getattr(value, "mode", None) is not None and hasattr(value, "requires_call")
+def resolve_canonical_tool_choice(value: Any) -> Optional[Any]:
+    """
+    Der Zustand, durch den die Emulation spricht.
+
+    Ein bereits normalisierter Zustand wird unverändert übernommen. Eine rohe
+    Angabe wird -- für die bestehenden Aufrufer dieser Ebene -- über
+    :func:`academicai.tool_choice_enforcement.canonical_tool_choice` normalisiert,
+    also durch **denselben** Normalisierer wie die Durchsetzung. Diese Ebene liest
+    die Rohschlüssel dadurch nie selbst; sie ist kein zweiter, schwächerer
+    Ausleger derselben Anfrage.
+    """
+    state = _canonical_state(value)
+    if state is not None or value is None:
+        return state
+
+    from academicai.tool_choice_enforcement import ToolChoiceError, canonical_tool_choice
+
+    try:
+        return canonical_tool_choice(value)
+    except ToolChoiceError:
+        # Die Durchsetzung hat diese Angabe auf dem Request-Pfad bereits mit 400
+        # abgelehnt; der Prompt-Bauer rät hier nicht und baut keinen Hinweis darauf.
+        return None
+
+
+def _extract_specific_tool_name(tool_choice: Any) -> Optional[str]:
+    """
+    Der genannte Tool-Name aus dem **kanonischen Zustand** (Feld ``single_name``).
+
+    Nur ``mode == "named"`` benennt genau ein Tool; jede andere Wahl liefert
+    ``None``. Eine rohe Client-Angabe (String, Dict) wird bewusst nicht ausgelegt:
+    das wäre eine zweite Auslegung derselben Anfrage, und genau die verwarf die
+    flache Namensschreibweise.
+    """
+    from academicai.tool_choice_enforcement import MODE_NAMED
+
+    state = _canonical_state(tool_choice)
+    if state is None or state.mode != MODE_NAMED:
+        return None
+    return state.single_name or None
 
 
 def _requires_tool_call(tool_choice: Any) -> bool:
-    """True, wenn die Toolwahl mindestens einen Aufruf verlangt."""
-    if _is_tool_choice_decision(tool_choice):
-        return bool(tool_choice.requires_call)
-    return tool_choice == "required"
+    """True, wenn die Toolwahl mindestens einen Aufruf verlangt (Feld ``requires_call``)."""
+    state = _canonical_state(tool_choice)
+    return bool(state.requires_call) if state is not None else False
 
 
 def _allows_parallel_calls(tool_choice: Any) -> bool:
-    """False nur bei explizitem ``parallel_tool_calls: false``."""
-    if _is_tool_choice_decision(tool_choice):
-        return bool(tool_choice.allows_parallel)
-    return True
+    """False nur bei explizitem ``parallel_tool_calls: false`` (Feld ``parallel_ok``)."""
+    state = _canonical_state(tool_choice)
+    return bool(state.parallel_ok) if state is not None else True
 
 
 def build_json_mode_system_prompt(tools: list, tool_choice: Any = None) -> str:
     """
     Baut den vollstaendigen System-Prompt fuer JSON-Mode Tool-Emulation mit tool_choice-Unterstuetzung.
 
-    ``tool_choice`` akzeptiert die rohe Client-Angabe sowie eine bereits
-    normalisierte :class:`academicai.tool_choice_enforcement.ToolChoiceDecision`.
-    Unter ``none`` wird dieser Prompt gar nicht erst erzeugt -- der reine
-    Textpfad sendet weder Katalog noch JSON-Huelle.
+    ``tool_choice`` ist ein kanonischer Zustand (``CanonicalToolChoice``) oder der
+    Adapter ``ToolChoiceDecision``. Eine rohe Client-Angabe wird der
+    Vollständigkeit halber durch ``canonical_tool_choice`` normalisiert -- nie
+    durch direktes Lesen ihrer Schlüssel. Unter ``none`` wird dieser Prompt gar
+    nicht erst erzeugt: der reine Textpfad sendet weder Katalog noch JSON-Huelle.
     """
+    from academicai.tool_choice_enforcement import MODE_NONE
+
+    state = resolve_canonical_tool_choice(tool_choice)
+
     tool_lines = [_compact_tool_def(t) for t in tools if _compact_tool_def(t)]
     tool_list = "\n".join(tool_lines) if tool_lines else "(none)"
     prompt = _TOOL_SYSTEM_TEMPLATE.format(tool_list=tool_list)
 
-    specific_tool = _extract_specific_tool_name(tool_choice)
-    if _requires_tool_call(tool_choice) and not specific_tool:
+    specific_tool = _extract_specific_tool_name(state)
+    if _requires_tool_call(state) and not specific_tool:
         prompt += (
             "\n\nCRITICAL INSTRUCTION - MANDATORY TOOL CALL:\n"
             "A tool call is MANDATORY for this request. You are FORBIDDEN from responding with "
@@ -275,14 +321,14 @@ def build_json_mode_system_prompt(tools: list, tool_choice: Any = None) -> str:
             f"You MUST call the specific tool '{specific_tool}'. You are FORBIDDEN from responding with "
             f'{{"action": "respond"}} or calling any other tool. You MUST execute a tool call for "{specific_tool}".'
         )
-    elif tool_choice == "none":
+    elif state is not None and state.mode == MODE_NONE:
         prompt += (
             "\n\nCRITICAL INSTRUCTION - NO TOOL CALLS:\n"
             "You MUST NOT call any tools. You MUST respond with "
             '{"action": "respond", "content": "<your answer>"}.'
         )
 
-    if not _allows_parallel_calls(tool_choice):
+    if not _allows_parallel_calls(state):
         prompt += (
             "\n\nCRITICAL INSTRUCTION - SINGLE TOOL CALL ONLY:\n"
             "Emit at most ONE tool call. The multi-call format "
@@ -303,14 +349,17 @@ def inject_tools_into_messages(messages: list, tools: list, tool_choice: Any = N
     """
     if not tools:
         return messages
-    prompt = build_json_mode_system_prompt(tools, tool_choice=tool_choice)
+    state = resolve_canonical_tool_choice(tool_choice)
+    prompt = build_json_mode_system_prompt(tools, tool_choice=state)
 
-    specific_tool = _extract_specific_tool_name(tool_choice)
-    if _requires_tool_call(tool_choice) and not specific_tool:
+    from academicai.tool_choice_enforcement import MODE_NONE
+
+    specific_tool = _extract_specific_tool_name(state)
+    if _requires_tool_call(state) and not specific_tool:
         reminder_content = 'Respond with a JSON tool call as specified above. A tool call is mandatory; {"action": "respond"} is forbidden.'
     elif specific_tool:
         reminder_content = f'Respond with a JSON tool call calling tool "{specific_tool}". You MUST call this specific tool; {{"action": "respond"}} is forbidden.'
-    elif tool_choice == "none":
+    elif state is not None and state.mode == MODE_NONE:
         reminder_content = 'Respond with JSON {"action": "respond", "content": "..."}. Do not call any tools.'
     else:
         reminder_content = "Respond with the JSON format as specified above."

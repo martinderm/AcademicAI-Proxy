@@ -73,6 +73,7 @@
    - Message-Textlänge: `ACADEMICAI_MAX_MESSAGE_TEXT_CHARS` (Default: 500.000 Chars)
    - Gesamt-JSON-Payload: `ACADEMICAI_MAX_REQUEST_JSON_CHARS` (Default: 2.000.000 Chars)
    - Nachrichtenanzahl: `ACADEMICAI_MAX_MESSAGES` (Default: 200)
-   - Bei Überschreitung wird der Request mit `413 Content Too Large` abgewiesen und mit exakten Zählwerten in `server.log` protokolliert.
+   - `tool_choice`-Teilmenge: dieselben Grenzen wie `tools` für `allowed_tools.tools` / `tools` (`MAX_TOOLS` Einträge, `MAX_TOOL_SCHEMA_CHARS` je Eintrag), geprüft **vor** der Auswertung der Toolwahl
+   - Bei Überschreitung wird der Request mit `413 Content Too Large` abgewiesen und mit exakten Zählwerten in `server.log` protokolliert. Ein Eintrag der `tool_choice`-Teilmenge, der kein Objekt ist, ist dagegen `422` — derselbe Schemafehler wie ein fehlerhaftes Tool.
 4. **Datenschutz & Anonymisierung bei lokaler Kostenberechnung:**  
    Die Request-Historie (`recent_requests`) speichert ausschließlich Zählwerte, Timestamps, Modell-IDs und berechnete Kosten. Prompts, Completions, Tool-Argumente und rohe API-Keys werden unter keinen Umständen persistiert. Client-Schlüssel werden als unumkehrbare SHA-256 Hashes (`client_<hash[:8]>`) anonymisiert.
