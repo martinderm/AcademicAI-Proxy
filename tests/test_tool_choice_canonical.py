@@ -1427,6 +1427,20 @@ def raw_receivers_for() -> frozenset[str]:
     reader that stores the declaration under any other name walks through them --
     that is why the key-agnostic scans below exist, and why the docs say
     "no read through the listed receiver names" rather than "no read at all".
+
+    **Declared blind spots** (measured in review round 6, not guessed):
+    * a read on a receiver that is not a bare ``Name`` -- ``self.tool_choice.get``,
+      a call result, an attribute chain -- is not followed;
+    * a read in a **class body** outside any function is not seen, because the
+      walk visits function nodes only;
+    * iteration over ``some_dict.items()`` and ``operator.itemgetter("type")``
+      are calls but not constant-key ``.get``/``[]`` reads;
+    * dynamic key construction, ``**payload`` unpacking, ``getattr``, ``pop``,
+      ``setdefault`` and ``in`` are not reads of the kind this guard models.
+
+    None of these is a runtime hole in the proxy: the HTTP path always reaches
+    ``translate_tool_choice``. They are limits of what the *structural pin* can
+    prove, declared so that no sentence claims more than the guard measures.
     """
     return frozenset({"tool_choice", "raw", "choice", "spec", "decision", "body"})
 
@@ -1502,30 +1516,59 @@ def _agnostic_reads(node: ast.AST, keys: frozenset[str]) -> set[str]:
     return reads
 
 
-def all_functions(tree: ast.Module) -> list[ast.AST]:
+def _qualified_name(node: ast.AST, parents: dict[int, str]) -> str:
     """
-    **Every** function/method definition of a module, including class members.
+    ``Klasse.methode`` für eine Methode, sonst der blosse Funktionsname.
 
-    A list, not a dict: two definitions with the same name in one module are two
-    nodes, and a dict would silently keep only the last one. That is exactly the
-    hole review round 5 found -- a second ``__init__`` (there are seven) or a
-    duplicated helper name hid a reader from every guard.
+    Der Qualifizierer ist der Kern von Review-Runde 6 (F1/F2): ein blosser Name
+    macht eine gleichnamige Methode in einer *anderen* Klasse mit-frei, und ein
+    Dict nach blossem Namen verschluckt bei Doppelnamen die frühere Definition.
     """
-    return [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    ]
+    prefix = parents.get(id(node), "")
+    return f"{prefix}.{node.name}" if prefix else node.name
+
+
+def all_functions(tree: ast.Module) -> list[tuple[str, ast.AST]]:
+    """
+    **Jede** Definition als ``(qualifizierter_name, node)``, inklusive Methoden.
+
+    Eine Liste, kein Dict: zwei Definitionen gleichen Namens sind zwei Knoten, und
+    ein Dict behielte still nur die letzte. Genau diese Lücke fand Review-Runde 5
+    (sieben ``__init__`` in ``errors.py``) und Runde 6 (F1: der Route-Guard nutzte
+    weiterhin den Dict und übersah die erste Definition; F2: eine Allowlist nach
+    blossem Namen befreite eine gleichnamige Methode in einer anderen Klasse).
+
+    Der Qualifizierer wird über die AST-Elternkette gebildet: eine Funktion
+    innerhalb einer Klasse heisst ``Klasse.funktion``, eine verschachtelte
+    Funktion ``outer.inner``.
+    """
+    parents: dict[int, str] = {}
+    found: list[tuple[str, ast.AST]] = []
+
+    def walk(node: ast.AST, prefix: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                walk(child, f"{prefix}.{child.name}" if prefix else child.name)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qualified = f"{prefix}.{child.name}" if prefix else child.name
+                found.append((qualified, child))
+                # Verschachtelte Funktionen mit eigenem Qualifizierer erfassen.
+                walk(child, qualified)
+            else:
+                walk(child, prefix)
+
+    walk(tree, "")
+    return found
 
 
 def tree_functions(tree: ast.Module) -> dict[str, ast.AST]:
     """
-    Name -> node, for the allowlist logic.
+    Qualifizierter Name -> node, für Aufrufer, die eine Map brauchen.
 
-    Convenience only; scanning must use :func:`all_functions`, because this dict
-    keeps just the last definition of a duplicated name.
+    Nur noch nachrangig: Scannen muss über :func:`all_functions` laufen, weil
+    jeder Dict-Zugriff bei Namensgleichheit Definitionen verliert.
     """
-    return {node.name: node for node in all_functions(tree)}
+    return {qualified: node for qualified, node in all_functions(tree)}
 
 
 def own_nodes(node: ast.AST) -> list[ast.AST]:
@@ -1554,10 +1597,14 @@ def test_h_app_and_responses_do_not_read_the_raw_choice_keys():
         path = ENFORCEMENT_MODULE.parent.joinpath(relative)
         assert path.exists(), f"{relative} is missing; the route guard cannot inspect it"
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        for name, node in tree_functions(tree).items():
+        # `all_functions`, not the name-keyed dict: review round 6 (F1) showed
+        # that a duplicated function name in a route module hid the first
+        # definition, and this guard is the only one covering type/function/name
+        # there.
+        for qualified, node in all_functions(tree):
             reads = raw_key_reads(node, raw_receivers_for())
             if reads:
-                offenders.append(f"{relative}:{name} reads {sorted(reads)}")
+                offenders.append(f"{relative}:{qualified} reads {sorted(reads)}")
 
     assert not offenders, (
         "a route module still interprets the raw tool_choice keys instead of consuming the "
@@ -1594,17 +1641,18 @@ def test_h_no_other_package_module_reads_a_choice_only_key():
 
         if path.name == enforcement_name:
             # The enforcement module legitimately *interprets* the declaration;
-            # the companion tests name every reader it may have.
+            # the companion tests name every reader it may have. Qualified names,
+            # so a method that merely shares a helper's name is not exempt.
             allowed = reachable_functions(functions, [CANONICAL_NAME]) | {
                 "limit_tool_choice_subset"
             }
         else:
             allowed = set()
 
-        for node in all_functions(tree):
+        for qualified, node in all_functions(tree):
             reads = _agnostic_reads(node, CHOICE_ONLY_KEYS)
-            if reads and node.name not in allowed:
-                offenders.append(f"{path.name}:{node.name} reads {sorted(reads)}")
+            if reads and qualified not in allowed:
+                offenders.append(f"{path.name}:{qualified} reads {sorted(reads)}")
 
     assert inspected, "the package-wide guard found no modules to inspect"
     assert not offenders, (
@@ -1650,13 +1698,15 @@ def test_h_the_enforcement_module_names_every_raw_reader():
     }
     raw_receivers = raw_receivers_for()
     offenders: list[str] = []
-    for node in all_functions(ast.parse(ENFORCEMENT_MODULE.read_text(encoding="utf-8"))):
-        if node.name in allowed_readers:
+    for qualified, node in all_functions(
+        ast.parse(ENFORCEMENT_MODULE.read_text(encoding="utf-8"))
+    ):
+        if qualified in allowed_readers:
             continue
         reads = raw_key_reads(node, raw_receivers)
         reads |= _agnostic_reads(node, CHOICE_ONLY_KEYS)
         if reads:
-            offenders.append(f"{node.name} reads {sorted(reads)}")
+            offenders.append(f"{qualified} reads {sorted(reads)}")
 
     assert not offenders, (
         f"{ENFORCEMENT_MODULE.name} interprets the raw client keys outside the named "
@@ -1747,15 +1797,18 @@ def test_h_a_renamed_parameter_reader_in_the_emulation_helpers_is_caught():
         "build_tool_calls_sse_chunks",
         "apply_post_tool_guard",
     }
-    for name in sorted(tool_definition_readers):
-        assert name in functions, (
-            f"{name} is on the tool-definition allowlist but no longer exists; prune the list "
-            "instead of letting it drift"
+    # Keyed by the **qualified** name: a method in another class that merely shares
+    # one of these names is not exempt (review round 6, F2).
+    known = dict(all_functions(ast.parse(emulation.read_text(encoding="utf-8"))))
+    for qualified in sorted(tool_definition_readers):
+        assert qualified in known, (
+            f"{qualified} is on the tool-definition allowlist but no longer exists; prune the "
+            "list instead of letting it drift"
         )
-        receives = [arg.arg for arg in functions[name].args.args]
+        receives = [arg.arg for arg in known[qualified].args.args]
         assert "tool_choice" not in receives, (
-            f"{name} takes a tool_choice but is allowlisted as a tool-definition reader; it "
-            "would hide a real reader"
+            f"{qualified} takes a tool_choice but is allowlisted as a tool-definition reader; "
+            "it would hide a real reader"
         )
 
     # Every function in the module is scanned, not only the entry points: that is
@@ -1766,10 +1819,10 @@ def test_h_a_renamed_parameter_reader_in_the_emulation_helpers_is_caught():
     covered = reachable_functions(functions, choice_helpers)
 
     offenders = [
-        f"{node.name} reads {sorted(reads)}"
-        for node in all_functions(ast.parse(emulation.read_text(encoding="utf-8")))
+        f"{qualified} reads {sorted(reads)}"
+        for qualified, node in all_functions(ast.parse(emulation.read_text(encoding="utf-8")))
         for reads in (receiver_agnostic_raw_reads(node),)
-        if reads and node.name not in tool_definition_readers
+        if reads and qualified not in tool_definition_readers
     ]
     assert not offenders, (
         "tool_emulation.py interprets the raw tool_choice keys instead of consuming the "
