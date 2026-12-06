@@ -1508,25 +1508,6 @@ def _agnostic_reads(node: ast.AST, keys: frozenset[str]) -> set[str]:
     return reads
 
 
-def reachable_functions(functions: dict[str, ast.AST], entries: list[str]) -> set[str]:
-    """``entries`` plus everything they reach through direct calls, transitively."""
-    reached: set[str] = set()
-    pending = list(entries)
-    while pending:
-        name = pending.pop()
-        if name in reached or name not in functions:
-            continue
-        reached.add(name)
-        for child in own_nodes(functions[name]):
-            if isinstance(child, ast.Call):
-                callee = child.func
-                if isinstance(callee, ast.Name):
-                    pending.append(callee.id)
-                elif isinstance(callee, ast.Attribute):
-                    pending.append(callee.attr)
-    return reached
-
-
 def tree_functions(tree: ast.Module) -> dict[str, ast.AST]:
     """Every named function/method of a module, including class members."""
     functions: dict[str, ast.AST] = {}

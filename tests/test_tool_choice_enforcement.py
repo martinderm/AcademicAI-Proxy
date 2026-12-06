@@ -1631,7 +1631,7 @@ def test_normalize_allowed_tools_next_to_another_type_is_invalid(raw, conflictin
 def test_conflicting_allowed_tools_rejected_before_upstream(
     client, upstream, route, raw, conflicting_type
 ):
-    """The conflicting form is a 400 on both routes and never reaches the backend."""
+    """A subset beside a contradictory ``type`` is a 400 on both routes, before the backend."""
     capture = upstream(_tool_call_answer(ALPHA, {"query": "x"}))
 
     resp = _post_route(
