@@ -945,30 +945,57 @@ ALLOWED_REQUIRED_FLAT = {
     "tools": [{"type": "function", "name": ALPHA}],
 }
 
+# The duplicate axis: the same usable name listed twice is one declaration.
 DUPLICATE_ALLOWED = {
     "type": "allowed_tools",
-    "allowed_tools": {
-        "mode": "auto",
-        "tools": [
-            TOOL_ALPHA,
-            TOOL_ALPHA,
-            {"type": "function", "function": {}},
-            {"type": "function", "function": {"name": "   "}},
-            {"type": "function"},
-        ],
-    },
+    "allowed_tools": {"mode": "auto", "tools": [TOOL_ALPHA, TOOL_ALPHA]},
 }
 
+# A single-name subset cannot show *order* preservation, so the same collapse is
+# pinned directly on the canonical path with a deliberately unsorted list.
+DUPLICATE_MIXED_ALLOWED = {
+    "type": "allowed_tools",
+    "allowed_tools": {"mode": "auto", "tools": [TOOL_BETA, TOOL_ALPHA, TOOL_BETA]},
+}
 
-def test_allowed_tools_duplicates_and_empty_names_are_deterministic(client, upstream):
-    """Duplicate and empty names collapse to one permitted name; no duplicate call slots."""
+# Every entry a subset cannot map to a function name (T1c all-or-nothing).
+UNUSABLE_ALLOWED_ENTRIES = [
+    ({"type": "function", "function": {}}, "nameless-function-object"),
+    ({"type": "function", "function": {"name": "   "}}, "whitespace-name"),
+    ({"type": "function"}, "type-only"),
+    ({"type": "web_search"}, "hosted"),
+]
+
+
+def test_allowed_tools_duplicate_names_are_deduplicated_in_client_order(client, upstream):
+    """
+    Duplicate names collapse to one permitted name, keeping the client's order.
+
+    Why this assertion changed (T1c): the former version of this test mixed the
+    legitimate duplicate with *nameless* declarations (``{"function": {}}``,
+    ``{"function": {"name": "   "}}``, ``{"type": "function"}``) and expected
+    ``200`` plus a silent drop of those entries. ``allowed_tools`` is now
+    all-or-nothing: dropping an unusable entry would *widen* the subset the
+    client asked for, so the whole list is rejected with ``400
+    unsupported_tool_choice`` (see ``test_allowed_tools_unusable_entry_rejects_the_whole_subset``).
+    Only the duplicate axis stays a ``200`` case.
+    """
     upstream(_tool_call_answer(ALPHA, {"query": "x"}))
 
-    resp = _post_chat(client, _chat_body(tools=[TOOL_ALPHA, TOOL_BETA], tool_choice=DUPLICATE_ALLOWED))
+    resp = _post_chat(
+        client, _chat_body(tools=[TOOL_ALPHA, TOOL_BETA], tool_choice=DUPLICATE_ALLOWED)
+    )
 
     assert resp.status_code == 200, resp.text
     message = resp.json()["choices"][0]["message"]
     assert [c["function"]["name"] for c in message.get("tool_calls") or []] == [ALPHA], message
+
+    # One declaration, one entry -- and the order is the client's, not sorted.
+    decision = normalize_tool_choice(DUPLICATE_MIXED_ALLOWED)
+    assert decision.mode == "allowed", decision
+    assert decision.allowed_names == (BETA, ALPHA), (
+        f"duplicates were not collapsed in client order: {decision.allowed_names!r}"
+    )
 
     # A call outside the (deduplicated) set is still rejected.
     capture = upstream(_tool_call_answer(BETA, {"value": "x"}))
@@ -977,6 +1004,40 @@ def test_allowed_tools_duplicates_and_empty_names_are_deterministic(client, upst
     )
     _assert_tool_choice_violation(resp_outside)
     assert BETA not in capture.serialized_messages, capture.serialized_messages
+
+
+@pytest.mark.parametrize(
+    "unusable_entry",
+    [entry for entry, _ in UNUSABLE_ALLOWED_ENTRIES],
+    ids=[case_id for _, case_id in UNUSABLE_ALLOWED_ENTRIES],
+)
+def test_allowed_tools_unusable_entry_rejects_the_whole_subset(
+    client, upstream, unusable_entry
+):
+    """
+    A subset is all-or-nothing (T1c): one unusable entry rejects the whole list.
+
+    The entry is listed *beside* a perfectly usable ``TOOL_ALPHA`` on purpose. The
+    former behaviour kept alpha and dropped the nameless/hosted entry, i.e. it
+    silently widened the client's subset. That is why the assertion moved from
+    ``200`` with deduplication to ``400 unsupported_tool_choice``: the proxy may
+    not offer more than the client wrote. The request is rejected before any
+    upstream call, so the model never sees a widened catalogue.
+    """
+    capture = upstream(_tool_call_answer(ALPHA, {"query": "x"}))
+
+    subset = {
+        "type": "allowed_tools",
+        "allowed_tools": {"mode": "auto", "tools": [TOOL_ALPHA, unusable_entry]},
+    }
+
+    resp = _post_chat(client, _chat_body(tools=[TOOL_ALPHA, TOOL_BETA], tool_choice=subset))
+
+    _assert_unsupported_tool_choice(resp)
+    assert "allowed_tools" in resp.text, resp.text
+    assert not capture.calls, (
+        f"a subset with the unusable entry {unusable_entry!r} still reached the backend"
+    )
 
 
 def test_allowed_tools_without_usable_name_is_unsupported(client, upstream):

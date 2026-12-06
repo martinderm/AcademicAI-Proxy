@@ -1,69 +1,75 @@
 """
-Tool-Choice-Enforcement (Spec T1, restrukturiert nach Spec T1b)
+Tool-Choice-Enforcement (Spec T1, striktes Eingangsschema nach Spec T1d)
 
 Setzt die Toolwahl eines Clients *vor* der Serialisierung der Modellantwort durch.
 Ein einziger Prüfpfad wird von der Chat-Completions- und der Responses-Route
 genutzt (beide laufen durch ``_execute_completion_pipeline``):
 
-  canonical_tool_choice(raw)   -> der EINE kanonische Zustand (einziger Rohleser
-                                  der tool_choice-Angabe in diesem Modul)
+  translate_tool_choice(raw)   -> kanonischer Zustand ODER 400 (tabellengesteuert)
+  validate_canonical(state)    -> validierter Zustand, liest *keine* Rohschlüssel
+  canonical_tool_choice(raw)   -> dünner Wrapper: translate + validate (bestehende Aufrufer)
   normalize_tool_choice(raw)   -> derselbe Zustand als ToolChoiceDecision
   plan_tools(tools, decision)  -> die tatsächlich anzubietenden Tool-Definitionen
   validate_result(...)         -> typisierte Ausnahme bei Verstoss
 
-**Einziger Rohleser.** ``canonical_tool_choice`` liest die gesamte
-Client-Angabe (``type``, ``allowed_tools``, ``function``, ``name``, ``mode``)
-gemeinsam und liefert *genau einen* Zustand:
+**Zwei Schichten, beide total.** :func:`translate_tool_choice` ist der einzige
+Ort **im Paket**, der die Rohangabe liest, und er ist datengetrieben: die
+Übersetzungstabelle :data:`TOOL_CHOICE_FORMS` ist die eigentliche Regel, ein
+generischer Matcher wertet sie aus. Auch ``tool_emulation.py`` legt die Angabe
+nicht ein zweites Mal aus -- es nimmt den kanonischen Zustand (oder den Adapter
+``ToolChoiceDecision``) entgegen. Jede Zeile deklariert
 
-  ``mode``          auto | none | required | named | allowed
-  ``single_name``   der genannte Tool-Name (nur ``named``)
-  ``allowed_names`` die erlaubte Teilmenge (nur ``allowed``)
-  ``parallel_ok``   False nur bei explizitem ``parallel_tool_calls: false``
-  ``requires_call`` ob mindestens ein Aufruf verpflichtend ist
+  ``top_keys``    die erlaubten Top-Level-Schlüssel der Form,
+  ``nested``      Pfad -> erlaubte Schlüssel *jedes* verschachtelten Objekts
+                  (``allowed_tools``, ``function``, Tool-Einträge),
+  ``value_types`` voller Pfad -> erwarteter Python-Typ,
+  ``matches``     Pfad -> die Werte, die diese Zeile auswählen,
+  ``mode``        den resultierenden kanonischen ``mode``,
+  ``example``     eine gültige Rohangabe, damit die Zeile ausführbar bleibt.
 
-Kein anderer Codepfad **in diesem Modul** liest diese Rohschlüssel; ``app.py`` und
-``responses.py`` konsumieren nur den normalisierten Zustand. ``tool_emulation.py`` liest
-``function``/``name`` weiterhin selbst für die Prompt-Erzeugung — über HTTP kein
-Umgehungspfad, weil die Pipeline die normalisierte Entscheidung übergibt, für direkte
-Aufrufer der Emulations-Helfer aber ein zweiter Rohleser. Diese Lücke schließt T1d
-(striktes Eingangsschema mit genau einem tabellengesteuerten Leser).
+:func:`validate_canonical` liest nur den bereits kanonischen Zustand (``mode``,
+``single_name``, ``allowed_names``, ``parallel_ok``, ``requires_call``) und
+weist einen in sich widersprüchlichen Zustand mit ``400`` ab.
 
-**Explizite Präzedenz** (erster Treffer gewinnt, in dieser Reihenfolge):
+**Eine Tabelle, nicht eine Kette.** Eine zusätzliche akzeptierte Form ist eine
+Datenänderung (eine Zeile), kein neuer Codepfad -- genau die sequentiellen
+Zweige hatten über sechs Review-Runden je einen Schlüssel still verworfen.
 
-  1. ``allowed_tools``-Schlüssel vorhanden -> der ``type`` muss fehlen oder
-     ``allowed_tools`` sein, sonst 400, das beide nennt.
-  2. sonst ``type == "allowed_tools"`` -> flache Form (``mode``/``tools`` auf
-     oberster Ebene).
-  3. sonst ``type`` in ``auto``/``none``/``required`` (``strip`` + ``lower``) ->
-     einfache Wahl; ein Tool-Name daneben ist ein Konflikt.
-  4. sonst ``type`` fehlt oder ``function`` -> benannte Wahl, Name erforderlich.
-  5. sonst hosted -> 400, das den Typ als hosted nennt; sonst unbekannt -> 400
-     ``unknown tool_choice type``.
+**Schlüssel-Eigentum rekursiv.** Jede Zeile deklariert die Schlüssel auf *jeder*
+Ebene. Ein Schlüssel, den die ausgewählte Zeile dort nicht besitzt, ist ein
+``400`` mit **vollem Pfad**: ``allowed_tools.Mode``, ``tools[0].foo``,
+``function.bogus``. Auch ein Schlüssel außerhalb des Vokabulars (``functoin``,
+``extra``) nennt seinen vollen Pfad. **JSON-Schlüssel sind case-sensitiv**:
+``Mode``, ``modes``, ``Tools`` sind Tippfehler, keine Aliase. Nur **Werte** von
+``type`` werden normalisiert (``strip`` + ``lower``), weshalb ``{"type": "AUTO"}``
+weiterhin ``auto`` ist.
 
-``parallel_tool_calls`` wird zuerst geprüft, weil es von der Wahl unabhängig ist;
-innerhalb einer Stufe gilt die Reihenfolge Typ -> Name -> Teilmenge.
+**Uninterpretierbare Werte sind immer 400.** ``{"type": "auto", "function":
+"alpha"}`` ist ein ``400`` mit Pfad ``function`` und erwartetem Typ -- niemals ein
+stilles „nichts deklariert“ (das wäre ``auto``, obwohl der Client ``alpha``
+verlangte). Dasselbe gilt für ``{"allowed_tools": "auto"}``, ``{"name": 5}`` und
+für eine ``allowed_tools.tools``-Liste, deren Eintrag kein Objekt ist.
 
-Unterstützte Entscheidungen:
+**Doppelnamen.** Ein Tool-Name existiert in zwei Schreibweisen
+(``function.name`` und flach ``name``). Beide werden gemeinsam gelesen. Ein
+**Widerspruch** ist ein ``400``, das beide Namen und die Schreibweisen nennt --
+auf oberster Ebene *und* auf Tool-Eintragsebene (``tools[i]``). Eine
+**identische** Doppelung dagegen ist *eine* Angabe und wird akzeptiert: der
+Client hat denselben Namen zweimal geschrieben, dabei geht keine Information
+verloren.
+
+**``allowed_tools.tools`` ist alles-oder-nichts.** Ein einziger nicht abbildbarer
+Eintrag (kein Objekt, ohne Namen, hosted) lehnt die ganze Teilmenge ab, weil ein
+stilles Weglassen sie *ausweiten* würde -- der Client erlaubte dann mehr, als er
+geschrieben hat. Doppelte Namen werden in Client-Reihenfolge entdoppelt.
+
+Unterstützte Entscheidungen (je eine Tabellenzeile):
 
   ``none``      reiner Textpfad: kein Katalog, keine Tool-Anweisung, keine JSON-Hülle;
                 ohne mitgeschickte Tool-Definition bleibt eine JSON-Antwort zudem
                 unverändert (keine Human-Umschreibung)
   ``auto``      Katalog anbieten, Text oder registrierter Aufruf erlaubt
   ``required``  Katalog anbieten, mindestens ein Aufruf verpflichtend
-
-Die einfachen Wahlen sind in beiden Schreibweisen zulässig: ``"auto"`` und
-``{"type": "auto"}`` (analog ``none``/``required``) sind derselbe Vertrag; die
-Objektform wird auf ihre Stringform abgebildet. Der ``type`` einer Objektform wird
-dafür wie die Stringform normalisiert (``strip`` + ``lower``): ``{"type": "AUTO"}``
-ist ``"AUTO"`` und damit ``"auto"``. Ein Tool-Name neben einer einfachen Wahl ist
-widersprüchlich und wird fail-closed abgelehnt, statt den Namen still fallen zu
-lassen (``{"type": "required", "function": {"name": X}}`` erlaubte sonst jedes
-registrierte Tool). Dasselbe gilt für den Schlüssel ``allowed_tools`` neben einem
-anderen Typ: ``{"type": "none", "allowed_tools": {...}}``, ``{"type": "required",
-...}``, ``{"type": "function", "function": {...}, "allowed_tools": {...}}`` und
-``{"type": "web_search", "allowed_tools": {...}}`` sind Widersprüche und werden
-mit ``unsupported_tool_choice`` abgewiesen, statt als erlaubte Teilmenge
-durchzurutschen.
   ``named``     ausschließlich die Signatur des genannten Tools, Aufruf verpflichtend
   ``allowed``   Teilmenge (``allowed_tools``), ``mode: auto|required``; verschachtelt
                 (``{"type": "allowed_tools", "allowed_tools": {...}}``) oder flach
@@ -73,12 +79,20 @@ durchzurutschen.
                 bildet nur Funktions-Tools ab und lehnt den Rest fail-closed ab. Ein
                 unbekannter ``type`` wird als unbekannt benannt, nicht als hosted tool.
 
+Die einfachen Wahlen sind in beiden Schreibweisen zulässig (``"auto"`` und
+``{"type": "auto"}``, analog ``none``/``required``); beide Zeilen erzeugen
+denselben kanonischen Zustand. Ein Tool-Name neben einer einfachen Wahl ist
+widersprüchlich und wird fail-closed abgelehnt, statt den Namen still fallen zu
+lassen. ``parallel_tool_calls`` ist von der Wahl unabhängig und wird deshalb
+zuerst geprüft.
+
 Jeder Verstoss wird als :class:`ToolChoiceError` (HTTP 400) mit einem stabilen
 ``code`` und einer Meldung, die den Grund nennt, geworfen. Das ist die einzige
 HTTP-Abbildung; die Exception wird zentral vom ``AcademicAIError``-Handler der
 App serialisiert (Body: ``{"error": {"code": ..., "message": ...}}``).
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
@@ -111,6 +125,257 @@ _HOSTED_TOOL_TYPES = frozenset(
     }
 )
 _MISSING = object()
+
+_CANONICAL_MODES = (MODE_AUTO, MODE_NONE, MODE_REQUIRED, MODE_NAMED, MODE_ALLOWED)
+
+# ---------------------------------------------------------------------------
+# Die Übersetzungstabelle (Spec T1d) -- eine Zeile je akzeptierter Form
+# ---------------------------------------------------------------------------
+
+# Die Tabelle IST der Vertrag: :func:`translate_tool_choice` entscheidet die Form
+# nicht selbst, sondern wählt die Zeile, deren ``matches`` passen, und prüft
+# danach genau die Schlüssel, Typen und Pflichtangaben, die die Zeile deklariert.
+# Eine zusätzliche akzeptierte Form ist deshalb eine Datenänderung (eine Zeile),
+# kein neuer Codepfad -- die sequentiellen Zweige hatten über sechs Review-Runden
+# je einen Schlüssel still verworfen.
+#
+# ``matches`` wird über :func:`_selector_value` ausgewertet: ``raw`` ist die Art
+# der Angabe (``null`` | ``string`` | ``object``), ``text`` der normalisierte
+# String, jeder andere Pfad der Wert an diesem Pfad (String normalisiert, sonst
+# seine Art: ``absent`` | ``null`` | ``object`` | ``list`` | ``string`` |
+# ``scalar``). Eine Zeile passt, wenn JEDER Eintrag passt; bei mehreren
+# passenden Zeilen gewinnt die spezifischere (mehr Einträge), dann die frühere.
+#
+# ``nested`` deklariert die erlaubten Schlüssel *jedes* verschachtelten Objekts
+# (Pfad -> Schlüsselmenge), ``value_types`` den erwarteten Typ *jedes* Schlüssels
+# unter seinem vollen Pfad, ``required`` die Pflichtangaben je Ebene als Gruppen
+# (jede Gruppe: mindestens ein Pfad muss deklariert sein) und ``enum`` die
+# erlaubten Werte eines Pfades. Damit ist keine Ebene mehr "nur das, was der
+# Zweig gerade liest".
+
+
+@dataclass(frozen=True)
+class ToolChoiceForm:
+    """Eine Zeile der Übersetzungstabelle: eine akzeptierte Form und ihr Zustand."""
+
+    form_id: str
+    top_keys: frozenset[str]
+    mode: str
+    example: Any
+    nested: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    value_types: Mapping[str, Any] = field(default_factory=dict)
+    required: Mapping[str, tuple[frozenset[str], ...]] = field(default_factory=dict)
+    enum: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    matches: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    #: Tabellenpfad des ``allowed_tools``-Objekts dieser Form ("" = oberste Ebene).
+    subset: str = ""
+    #: Zusätzlich geduldete Schlüssel je Ebene: die Standardfelder einer
+    #: Funktions-Tool-Definition, die der Client unverändert mitschickt. Sie sind
+    #: keine Wahl-Angabe (die Emulation liest sie nicht), werden aber typgeprüft,
+    #: damit ein Tippfehler nicht als "unbekanntes Feld" durchrutscht.
+    extra_keys: Mapping[str, frozenset[str]] = field(default_factory=dict)
+
+
+_EXAMPLE_FUNCTION_TOOL = {"type": "function", "function": {"name": "alpha"}}
+
+#: Pflichtangaben einer Funktions-Tool-Deklaration: die Signatur braucht einen Namen.
+_FUNCTION_SCOPE_REQUIRED: tuple[frozenset[str], ...] = (frozenset({"name"}),)
+#: Ein Tool-Eintrag nennt seinen Namen in einer der beiden Schreibweisen.
+_ENTRY_NAME_REQUIRED: tuple[frozenset[str], ...] = (
+    frozenset({"function.name", "name"}),
+)
+#: Die Standardfelder einer Funktions-Tool-Definition. Ein Tool-Eintrag darf sie
+#: unverändert mitschicken (der Client nennt dort seine echte Signatur), sie sind
+#: aber keine Wahl-Angabe: ``type`` wählt den Eintrag, ``description`` und
+#: ``parameters`` beschreiben das Tool. Sie stehen als ``extra_keys`` in der Zeile.
+_FUNCTION_BODY_KEYS = frozenset({"name", "description", "parameters", "strict"})
+
+TOOL_CHOICE_FORMS: tuple[ToolChoiceForm, ...] = (
+    # -- die Angabe fehlt ganz -------------------------------------------------
+    ToolChoiceForm(
+        form_id="absent",
+        top_keys=frozenset(),
+        mode=MODE_AUTO,
+        example=None,
+        matches={"raw": ("null",)},
+    ),
+    # -- Stringform: dieselben drei einfachen Wahlen, dazu ein Tool-Name --------
+    ToolChoiceForm(
+        form_id="string-auto",
+        top_keys=frozenset(),
+        mode=MODE_AUTO,
+        example="auto",
+        matches={"raw": ("string",), "text": ("auto",)},
+    ),
+    ToolChoiceForm(
+        form_id="string-none",
+        top_keys=frozenset(),
+        mode=MODE_NONE,
+        example="none",
+        matches={"raw": ("string",), "text": ("none",)},
+    ),
+    ToolChoiceForm(
+        form_id="string-required",
+        top_keys=frozenset(),
+        mode=MODE_REQUIRED,
+        example="required",
+        matches={"raw": ("string",), "text": ("required",)},
+    ),
+    ToolChoiceForm(
+        form_id="string-named",
+        top_keys=frozenset(),
+        mode=MODE_NAMED,
+        example="alpha",
+        matches={"raw": ("string",)},
+    ),
+    # -- Objektform der einfachen Wahlen: {"type": "auto"|"none"|"required"} ----
+    ToolChoiceForm(
+        form_id="object-auto",
+        top_keys=frozenset({"type"}),
+        mode=MODE_AUTO,
+        example={"type": "auto"},
+        value_types={"type": str},
+        matches={"raw": ("object",), "type": ("auto",)},
+    ),
+    ToolChoiceForm(
+        form_id="object-none",
+        top_keys=frozenset({"type"}),
+        mode=MODE_NONE,
+        example={"type": "none"},
+        value_types={"type": str},
+        matches={"raw": ("object",), "type": ("none",)},
+    ),
+    ToolChoiceForm(
+        form_id="object-required",
+        top_keys=frozenset({"type"}),
+        mode=MODE_REQUIRED,
+        example={"type": "required"},
+        value_types={"type": str},
+        matches={"raw": ("object",), "type": ("required",)},
+    ),
+    # -- benannte Wahl, verschachtelt: {"type": "function", "function": {...}} --
+    ToolChoiceForm(
+        form_id="named-object",
+        top_keys=frozenset({"type", "function", "name"}),
+        mode=MODE_NAMED,
+        example=dict(_EXAMPLE_FUNCTION_TOOL),
+        nested={"function": frozenset({"name"})},
+        value_types={
+            "type": str,
+            "function": Mapping,
+            "name": str,
+            "function.name": str,
+        },
+        required={"function": _FUNCTION_SCOPE_REQUIRED},
+        matches={
+            "raw": ("object",),
+            "type": ("absent", "function"),
+            "function": ("object",),
+            "allowed_tools": ("absent",),
+        },
+    ),
+    # -- benannte Wahl, flach: {"type": "function", "name": ...} ---------------
+    ToolChoiceForm(
+        form_id="named-flat",
+        top_keys=frozenset({"type", "name"}),
+        mode=MODE_NAMED,
+        example={"type": "function", "name": "alpha"},
+        value_types={"type": str, "name": str},
+        required={"": _ENTRY_NAME_REQUIRED},
+        matches={
+            "raw": ("object",),
+            "type": ("absent", "function"),
+            "function": ("absent",),
+            "allowed_tools": ("absent",),
+        },
+    ),
+    # -- allowed_tools, verschachtelt: {"allowed_tools": {"mode","tools"}} -----
+    ToolChoiceForm(
+        form_id="allowed-nested",
+        top_keys=frozenset({"type", "allowed_tools"}),
+        mode=MODE_ALLOWED,
+        example={"allowed_tools": {"mode": "auto", "tools": [dict(_EXAMPLE_FUNCTION_TOOL)]}},
+        nested={
+            "allowed_tools": frozenset({"mode", "tools"}),
+            "allowed_tools.tools": frozenset({"type", "function", "name"}),
+            "allowed_tools.tools.function": frozenset({"name"}),
+        },
+        value_types={
+            "type": str,
+            "allowed_tools": Mapping,
+            "allowed_tools.mode": str,
+            "allowed_tools.tools": list,
+            "allowed_tools.tools.type": str,
+            "allowed_tools.tools.function": Mapping,
+            "allowed_tools.tools.name": str,
+            "allowed_tools.tools.description": str,
+            "allowed_tools.tools.parameters": Mapping,
+            "allowed_tools.tools.strict": bool,
+            "allowed_tools.tools.function.name": str,
+            "allowed_tools.tools.function.description": str,
+            "allowed_tools.tools.function.parameters": Mapping,
+            "allowed_tools.tools.function.strict": bool,
+        },
+        extra_keys={
+            "allowed_tools.tools": frozenset({"description", "parameters", "strict"}),
+            "allowed_tools.tools.function": frozenset({"description", "parameters", "strict"}),
+        },
+        required={
+            "allowed_tools": (frozenset({"tools"}),),
+            "allowed_tools.tools": _ENTRY_NAME_REQUIRED,
+            "allowed_tools.tools.function": _FUNCTION_SCOPE_REQUIRED,
+        },
+        enum={"allowed_tools.mode": _ALLOWED_MODES},
+        subset="allowed_tools",
+        matches={
+            "raw": ("object",),
+            "type": ("absent", "allowed_tools"),
+            "allowed_tools": ("object",),
+        },
+    ),
+    # -- allowed_tools, flach: {"type": "allowed_tools", "mode", "tools"} ------
+    ToolChoiceForm(
+        form_id="allowed-flat",
+        top_keys=frozenset({"type", "mode", "tools"}),
+        mode=MODE_ALLOWED,
+        example={"type": "allowed_tools", "mode": "auto", "tools": [dict(_EXAMPLE_FUNCTION_TOOL)]},
+        nested={
+            "tools": frozenset({"type", "function", "name"}),
+            "tools.function": frozenset({"name"}),
+        },
+        value_types={
+            "type": str,
+            "mode": str,
+            "tools": list,
+            "tools.type": str,
+            "tools.function": Mapping,
+            "tools.name": str,
+            "tools.description": str,
+            "tools.parameters": Mapping,
+            "tools.strict": bool,
+            "tools.function.name": str,
+            "tools.function.description": str,
+            "tools.function.parameters": Mapping,
+            "tools.function.strict": bool,
+        },
+        extra_keys={
+            "tools": frozenset({"description", "parameters", "strict"}),
+            "tools.function": frozenset({"description", "parameters", "strict"}),
+        },
+        required={
+            "": (frozenset({"tools"}),),
+            "tools": _ENTRY_NAME_REQUIRED,
+            "tools.function": _FUNCTION_SCOPE_REQUIRED,
+        },
+        enum={"mode": _ALLOWED_MODES},
+        subset="",
+        matches={
+            "raw": ("object",),
+            "type": ("allowed_tools",),
+            "allowed_tools": ("absent",),
+        },
+    ),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -209,68 +474,704 @@ def _tool_name(tool_def: Any) -> str:
     return ""
 
 
-def _shown_type(value: Any) -> str:
-    """Ein Typ, wie ihn eine Konfliktmeldung nennt (normalisiert, sonst ``repr``)."""
+# ---------------------------------------------------------------------------
+# Generischer Tabellen-Matcher (Spec T1d) -- der einzige Rohleser
+# ---------------------------------------------------------------------------
+
+#: Das Rohvokabular der Client-Angabe. Eine Zeile darf daraus nichts erfinden --
+#: ein Tippfehler in der Tabelle machte das Schema permissiv statt streng.
+_RAW_KEY_VOCABULARY = frozenset(
+    {"type", "function", "name", "mode", "tools", "allowed_tools", "description", "parameters", "strict"}
+)
+
+#: Der Typpfad des Vokabulars für die Meldung "keine Form akzeptiert das zusammen".
+_VOCABULARY_TYPES: dict[str, Any] = {
+    "type": str,
+    "function": Mapping,
+    "name": str,
+    "allowed_tools": Mapping,
+    "mode": str,
+    "tools": list,
+    "description": str,
+    "parameters": Mapping,
+    "strict": bool,
+}
+
+_TYPE_LABELS: dict[Any, str] = {
+    Mapping: "a JSON object (mapping)",
+    list: "a JSON array (list)",
+    str: "a string",
+}
+
+
+def _kind_of(value: Any) -> str:
+    """Die Art eines Werts, wie sie eine Tabellenzeile in ``matches`` nennt."""
+    if value is None:
+        return "null"
+    if isinstance(value, Mapping):
+        return "object"
+    if isinstance(value, list):
+        return "list"
     if isinstance(value, str):
-        return value.strip().lower()
-    return repr(value)
+        return "string"
+    return "scalar"
 
 
-def _declared_tool_name(nested_function: Any, flat_name: Any) -> str:
+def _normalized_text(value: Any) -> str:
+    """Ein String-Wert normalisiert (``strip`` + ``lower``); sonst leer."""
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _join_scope(scope: str, key: str) -> str:
+    """Der Tabellenpfad eines Kindes: ``allowed_tools`` + ``mode`` -> ``allowed_tools.mode``."""
+    return f"{scope}.{key}" if scope else key
+
+
+def _selector_value(shape: Mapping[str, str], path: str) -> str:
     """
-    Der genannte Tool-Name aus **bereits gelesenen** Werten (nested vor flach).
+    Der Wert eines ``matches``-Pfades als normalisierter Text.
 
-    Nimmt bewusst keine Rohangabe entgegen: den Client-Dict liest allein
-    :func:`canonical_tool_choice`, damit kein zweiter Codepfad die Schlüssel
-    ``function`` / ``name`` interpretiert.
+    ``shape`` ist die *einmalig* gelesene Form der Angabe
+    (:func:`_declaration_shape`): ``raw`` ist die Art der Angabe, ``text`` ihr
+    normalisierter String, jeder andere Pfad ist der Wert an genau diesem Pfad
+    (String normalisiert, sonst seine Art). ``absent`` bezeichnet einen fehlenden
+    Schlüssel -- bewusst verschieden von ``null``, damit ``{"allowed_tools": null}``
+    nicht als "kein allowed_tools" durchrutscht.
     """
-    if isinstance(nested_function, dict):
-        value = nested_function.get("name")
-    else:
-        value = flat_name
-    if isinstance(value, str) and value.strip():
+    return shape.get(path, "absent")
+
+
+def _declaration_shape(raw: Any) -> dict[str, str]:
+    """
+    Die **gemeinsam** gelesene Form der Rohangabe -- der einzige Rohzugriff.
+
+    Hier werden alle sechs Rohschlüssel des Vokabulars in einem Zug gelesen und in
+    eine flache Pfadkarte übersetzt (``type`` -> Art/Wert, ``allowed_tools``, …),
+    die der Tabellen-Matcher auswertet. Kein Zweig liest später einen Schlüssel
+    nach, den ein anderer schon hätte sehen müssen -- genau daraus entstand die
+    wiederkehrende Fehlerklasse.
+    """
+    if not isinstance(raw, Mapping):
+        return {"raw": _kind_of(raw), "text": _normalized_text(raw)}
+
+    declared = {
+        "type": raw.get("type", _MISSING),
+        "allowed_tools": raw.get("allowed_tools", _MISSING),
+        "function": raw.get("function", _MISSING),
+        "name": raw.get("name", _MISSING),
+        "mode": raw.get("mode", _MISSING),
+        "tools": raw.get("tools", _MISSING),
+    }
+
+    shape: dict[str, str] = {"raw": "object", "text": ""}
+    for key, value in declared.items():
+        if value is _MISSING:
+            continue
+        shape[key] = _normalized_text(value) if isinstance(value, str) else _kind_of(value)
+    return shape
+
+
+def _row_matches(shape: Mapping[str, str], form: ToolChoiceForm) -> bool:
+    """Ob eine Tabellenzeile diese Angabe auswählt (jeder ``matches``-Eintrag passt)."""
+    return all(
+        _selector_value(shape, path) in accepted for path, accepted in form.matches.items()
+    )
+
+
+def _select_form(raw: Any) -> tuple[ToolChoiceForm, dict[str, str]]:
+    """
+    Die passende Zeile aus :data:`TOOL_CHOICE_FORMS` -- datengetrieben, nie verzweigt.
+
+    Liest die Rohangabe **einmal** (:func:`_declaration_shape`) und wählt daraus die
+    spezifischste passende Zeile (mehr ``matches``-Einträge), bei Gleichstand die
+    frühere. Gibt es keine, nennt der ``400`` den Grund: hosted, unbekannt, falscher
+    Typ oder ein Schlüssel außerhalb des Vokabulars.
+    """
+    shape = _declaration_shape(raw)
+    candidates = [form for form in TOOL_CHOICE_FORMS if _row_matches(shape, form)]
+    if not candidates:
+        raise _unmatched_error(raw, shape)
+    return max(candidates, key=lambda form: (len(form.matches), -TOOL_CHOICE_FORMS.index(form))), shape
+
+
+def _unmatched_error(raw: Any, shape: Mapping[str, str]) -> ToolChoiceError:
+    """
+    Der ``400`` für eine Angabe, die keine Tabellenzeile auswählt.
+
+    Geprüft wird in der Reihenfolge, in der ein Client sich irrt: ein
+    ``allowed_tools`` neben einem anderen ``type`` (Widerspruch, beide genannt),
+    ein ``type``, das kein String ist, ein leerer/hosted/unbekannter ``type``, ein
+    ``allowed_tools``, das kein Objekt ist -- zuletzt ein Schlüssel außerhalb des
+    Vokabulars bzw. eine Schlüsselkombination, die keine Form zusammen akzeptiert.
+    Jeder Zweig nennt den vollen Pfad.
+    """
+    if not isinstance(raw, Mapping):
+        return unsupported_tool_choice(
+            f"tool_choice has unsupported type {type(raw).__name__}; "
+            "expected a string, an object or nothing at all"
+        )
+
+    has_allowed_tools = shape.get("allowed_tools", "absent") != "absent"
+    declared_type = raw.get("type", _MISSING)
+    normalized = _normalized_text(declared_type)
+
+    if has_allowed_tools and declared_type is not _MISSING and normalized != "allowed_tools":
+        named = normalized if normalized else f"{declared_type!r}"
+        return unsupported_tool_choice(
+            f"tool_choice type {named} must not carry 'allowed_tools'; a subset and a simple "
+            "or named choice are contradictory, so neither is silently chosen. Use type "
+            "'allowed_tools' to restrict the choice to a subset"
+        )
+
+    if declared_type is not _MISSING and not isinstance(declared_type, str):
+        return unsupported_tool_choice(
+            f"tool_choice path 'type' must be a string naming the choice form; expected a "
+            f"string such as 'auto', got {type(declared_type).__name__}"
+        )
+
+    if has_allowed_tools and shape.get("allowed_tools") != "object":
+        return unsupported_tool_choice(
+            f"tool_choice path 'allowed_tools' must be {_TYPE_LABELS[Mapping]}; expected the "
+            "object with 'mode' and 'tools', got "
+            f"{type(raw['allowed_tools']).__name__}"
+        )
+
+    if declared_type is not _MISSING:
+        if not normalized:
+            return unsupported_tool_choice(
+                "tool_choice path 'type' is empty after stripping; expected one of "
+                "'none', 'auto', 'required', 'function' or 'allowed_tools'"
+            )
+        if normalized in _HOSTED_TOOL_TYPES:
+            return unsupported_tool_choice(
+                f"tool_choice type {normalized!r} names a hosted tool that this proxy does not "
+                "emulate; only function tools are supported"
+            )
+        return unsupported_tool_choice(
+            f"unknown tool_choice type {normalized!r}; expected 'auto', 'none', 'required', "
+            "'function', 'allowed_tools' or no type at all"
+        )
+
+    if has_allowed_tools:
+        return unsupported_tool_choice(
+            "tool_choice declares 'allowed_tools' at a form that does not accept a subset; a "
+            "subset and a simple or named choice are contradictory, so neither is silently "
+            "chosen. Use type 'allowed_tools' to restrict the choice to a subset, or drop the "
+            "key entirely"
+        )
+
+    for key, expected in _VOCABULARY_TYPES.items():
+        if key in raw and not isinstance(raw[key], expected):
+            return unsupported_tool_choice(
+                f"tool_choice path {key!r} must be {_TYPE_LABELS.get(expected, str(expected))}; "
+                f"expected the declared value, got {type(raw[key]).__name__}"
+            )
+
+    foreign = sorted(str(key) for key in raw if key not in _RAW_KEY_VOCABULARY)
+    if foreign:
+        return unsupported_tool_choice(
+            f"tool_choice declares the key {foreign[0]!r}, which is not part of the raw "
+            f"vocabulary (declared: {foreign}); permitted keys are exactly "
+            f"{sorted(_RAW_KEY_VOCABULARY)} -- JSON keys are case-sensitive, so a different "
+            "spelling is a typo, not an alias"
+        )
+
+    return unsupported_tool_choice(
+        f"the keys {sorted(str(key) for key in raw)} match no accepted tool_choice form; a "
+        "named choice needs a name, and every accepted form owns a fixed key set with "
+        "case-sensitive JSON keys"
+    )
+
+
+def _keys_at(form: ToolChoiceForm, scope: str) -> frozenset[str]:
+    """Die erlaubten Schlüssel des Objekts an ``scope`` (oberste Ebene: ``top_keys``)."""
+    declared = form.top_keys if not scope else form.nested.get(scope, frozenset())
+    return declared | form.extra_keys.get(scope, frozenset())
+
+
+def _type_at(form: ToolChoiceForm, scope: str, key: str) -> Any:
+    """Der erwartete Werttyp des Schlüssels ``key`` an ``scope``."""
+    return form.value_types.get(_join_scope(scope, key), str)
+
+
+def _permitted_text(keys: frozenset[str]) -> str:
+    """Die erlaubten Schlüssel eines Objekts als Text für eine Konfliktmeldung."""
+    return ", ".join(repr(key) for key in sorted(keys))
+
+
+def _stray_key_error(
+    *,
+    form: ToolChoiceForm,
+    key: str,
+    full_path: str,
+    scope: str,
+    node: Mapping[str, Any],
+) -> ToolChoiceError:
+    """
+    Der ``400`` für einen Schlüssel, den die gewählte Zeile an dieser Ebene nicht besitzt.
+
+    Die Meldung nennt den **vollen Pfad** (``allowed_tools.Mode``, ``tools[0].foo``),
+    die Form und die erlaubten Schlüssel -- statt den Schlüssel still zu ignorieren.
+    Genau dieses Ignorieren erzeugte sechs Review-Runden derselben Fehlerklasse.
+    """
+    permitted = _keys_at(form, scope)
+
+    if key in ("function", "name") and form.mode == MODE_ALLOWED:
+        return unsupported_tool_choice(
+            f"tool_choice carries the tool name spelling {full_path!r} beside the "
+            "'allowed_tools' subset; a subset and a single name are contradictory, so neither "
+            f"is silently chosen. The subset form accepts exactly these keys here: "
+            f"{_permitted_text(permitted)}"
+        )
+
+    if key in ("function", "name") and form.mode not in (MODE_NAMED, MODE_ALLOWED):
+        declared = _normalized_text(node.get("type", ""))
+        named = f"type {declared!r}" if declared else f"the form {form.form_id!r}"
+        return unsupported_tool_choice(
+            f"tool_choice carries a tool name ({full_path!r}) beside {named}; a simple choice "
+            "names no tool, so use type 'function' to name exactly one. Permitted keys in this "
+            f"form are exactly {_permitted_text(permitted)}"
+        )
+
+    if key == "allowed_tools":
+        declared = _normalized_text(node.get("type", ""))
+        named = f"type {declared!r}" if declared else f"the form {form.form_id!r}"
+        if form.mode == MODE_NAMED:
+            named = "a named choice ('function'/'name')"
+        return unsupported_tool_choice(
+            f"tool_choice carries 'allowed_tools' at {full_path!r} beside {named}; a subset "
+            "and a simple or named choice are contradictory, so neither is silently chosen. "
+            f"This form accepts exactly these keys here: {_permitted_text(permitted)}"
+        )
+
+    return unsupported_tool_choice(
+        f"tool_choice declares the key {full_path!r}, which the form {form.form_id!r} does not "
+        f"own; permitted keys at that level are exactly {_permitted_text(permitted)}. JSON keys "
+        "are case-sensitive, so a different spelling is a typo, not an alias"
+    )
+
+
+def _require_type(value: Any, expected: Any, full_path: str, label: str) -> None:
+    """Ein Wert muss den von der Zeile deklarierten Typ haben (sonst ``400`` mit Pfad)."""
+    candidates = expected if isinstance(expected, tuple) else (expected,)
+    if any(isinstance(value, candidate) for candidate in candidates):
+        return
+    wanted = candidates[0]
+    raise unsupported_tool_choice(
+        f"tool_choice path {full_path!r} must be {_TYPE_LABELS.get(wanted, str(wanted))}; "
+        f"expected {label}, got {type(value).__name__}"
+    )
+
+
+def _declared_paths(node: Any) -> set[str]:
+    """
+    Alle Pfade, die ein (Teil-)Objekt tatsächlich *deklariert* -- relativ zu ihm.
+
+    Ein ``function``- oder ``name``-Schlüssel ohne brauchbaren Namen zählt nicht:
+    ein leerer Name ist keine Angabe, also erfüllt er auch keine Pflichtangabe.
+    """
+    found: set[str] = set()
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            name = str(key)
+            if name in ("function", "name") and not _declares_name(node, name):
+                continue
+            found.add(name)
+            found |= {f"{name}.{sub}" for sub in _declared_paths(value)}
+    elif isinstance(node, list):
+        for entry in node:
+            found |= _declared_paths(entry)
+    return found
+
+
+def _require_groups(
+    form: ToolChoiceForm,
+    node: Mapping[str, Any],
+    *,
+    scope: str,
+    display: str,
+) -> None:
+    """Die Pflichtangaben dieser Ebene: jede Gruppe verlangt mindestens einen Pfad."""
+    declared = _declared_paths(node)
+    for group in form.required.get(scope, ()):
+        if declared & set(group):
+            continue
+        where = display or "tool_choice"
+        spellings = " or ".join(f"{_join_scope(where, path)!r}" for path in sorted(group))
+        raise unsupported_tool_choice(
+            f"{where} declares none of the mandatory tool name spellings; expected {spellings}. "
+            "A choice form without its mandatory declaration is not interpretable, so it is "
+            "rejected instead of defaulting to something else"
+        )
+
+
+def _require_enum(
+    form: ToolChoiceForm,
+    node: Mapping[str, Any],
+    *,
+    scope: str,
+    display: str,
+) -> None:
+    """Ein aufgezählter Wert (``mode``, Eintragstyp) muss einer der erlaubten sein."""
+    for key, value in node.items():
+        accepted = form.enum.get(_join_scope(scope, str(key)))
+        if not accepted:
+            continue
+        if _normalized_text(value) in accepted:
+            continue
+        raise unsupported_tool_choice(
+            f"tool_choice path {_join_scope(display, str(key))!r} is {value!r}; expected one of "
+            f"{list(accepted)}"
+        )
+
+
+def _walk_declaration(
+    form: ToolChoiceForm,
+    node: Mapping[str, Any],
+    *,
+    scope: str,
+    display: str,
+) -> None:
+    """
+    Prüft **rekursiv** Schlüssel, Typen, Pflichtangaben und Aufzählungen einer Ebene.
+
+    ``scope`` ist der Tabellenpfad (ohne Indizes), ``display`` der Pfad, den eine
+    Meldung nennt (mit ``[i]`` für Listeneinträge). Jedes verschachtelte Objekt,
+    für das die Zeile einen Schlüsselsatz deklariert, wird besucht -- deshalb
+    gibt es keine Ebene, die nur prüft, was ihr Zweig gerade braucht.
+
+    Reihenfolge je Ebene: **zuerst** die Widersprüche, die der Client selbst benannt
+    hat (Tool-Name neben einer Teilmenge oder einer einfachen Wahl, ``allowed_tools``
+    neben einem anderen Typ), **dann** Eigentum und Werttyp, **dann** die Rekursion,
+    zuletzt die Pflichtangaben. Diese Reihenfolge ist Vertrag: eine Angabe, die zwei
+    Formen zugleich verlangt, nennt genau diesen Konflikt -- nicht einen übrig
+    gebliebenen Schlüssel, den erst die Eigentumsprüfung gefunden hätte.
+    """
+    owned = _keys_at(form, scope)
+    # ``allowed_tools`` ist Stufe 1 der dokumentierten Präzedenz: es schlägt jeden
+    # Namenskonflikt, also nennt es zuerst seinen Pfad.
+    conflicting = [
+        str(key)
+        for key in node
+        if key not in owned
+        and ((key in ("function", "name") and _declares_name(node, str(key))) or key == "allowed_tools")
+    ]
+    if conflicting:
+        priority = sorted(conflicting, key=lambda key: (key != "allowed_tools", conflicting.index(key)))
+        raise _stray_key_error(
+            form=form,
+            key=priority[0],
+            full_path=_join_scope(display, priority[0]),
+            scope=scope,
+            node=node,
+        )
+
+    for key, value in node.items():
+        full_path = _join_scope(display, str(key))
+        if key in ("function", "name") and not _declares_name(node, str(key)):
+            # Ein leerer Name deklariert nichts: in einer Form ohne Namenspflicht
+            # ist er damit weder fremd noch ein Widerspruch.
+            if form.mode == MODE_NAMED and key == "function":
+                raise unsupported_tool_choice(
+                    f"tool_choice path {full_path!r} declares no tool name (the value is an "
+                    f"empty name); expected 'function.name' or 'name' with a name such as "
+                    "'alpha'. An empty declaration is not a named choice"
+                )
+            continue
+        if key not in owned:
+            raise _stray_key_error(
+                form=form, key=str(key), full_path=full_path, scope=scope, node=node
+            )
+        _require_type(
+            value,
+            _type_at(form, scope, str(key)),
+            full_path,
+            "'function'" if str(key) == "function" else "the key's declared value",
+        )
+
+    for key, value in node.items():
+        full_path = _join_scope(display, str(key))
+        child_scope = _join_scope(scope, str(key))
+        if child_scope not in form.nested:
+            continue
+        if isinstance(value, list):
+            if not value:
+                raise unsupported_tool_choice(
+                    f"tool_choice path {full_path!r} is an empty list; expected at least one "
+                    "tool declaration, because an empty subset would be unsatisfiable"
+                )
+            for index, entry in enumerate(value):
+                entry_path = f"{full_path}[{index}]"
+                if not isinstance(entry, Mapping):
+                    raise unsupported_tool_choice(
+                        f"tool_choice path {entry_path!r} must be "
+                        f"{_TYPE_LABELS[Mapping]}; expected one tool declaration, got "
+                        f"{type(entry).__name__}"
+                    )
+                _walk_declaration(form, entry, scope=child_scope, display=entry_path)
+        elif isinstance(value, Mapping):
+            _walk_declaration(form, value, scope=child_scope, display=full_path)
+
+    _require_groups(form, node, scope=scope, display=display)
+    _require_enum(form, node, scope=scope, display=display)
+
+
+def _declared_name(raw: Mapping[str, Any], spelling: str, *, display: str) -> str:
+    """
+    Ein deklarierter Tool-Name einer Schreibweise, ``""`` wenn nicht gesetzt.
+
+    Ein **nicht-string** Wert (auch ``None``) ist nicht interpretierbar und wird mit
+    seinem Pfad abgewiesen. Ein String, der nach ``strip`` leer ist, *deklariert
+    nichts*: in einer Form, die keinen Namen erwartet, ist er damit kein fremder
+    Schlüssel; in der benannten Wahl prüft :func:`_one_tool_name` die Pflichtangabe.
+    """
+    if spelling not in raw:
+        return ""
+    value = raw[spelling]
+    if isinstance(value, str):
         return value.strip()
-    return ""
+    raise unsupported_tool_choice(
+        f"tool_choice path {_join_scope(display, spelling)!r} must be a tool name; expected a "
+        f"string such as 'alpha', got {type(value).__name__}. A non-string name declares no "
+        "tool, which is rejected instead of being read as 'no name'"
+    )
 
 
-def _parse_allowed_tools(
-    mode_value: Any,
-    tools_value: Any,
+def _declares_name(raw: Mapping[str, Any], key: str) -> bool:
+    """
+    Ob der Schlüssel ``key`` (:``function``/``name``) an dieser Ebene etwas deklariert.
+
+    Ein ``function``-Objekt ohne ``name``-Schlüssel ist keine Namensdeklaration,
+    sondern eine uninterpretierbare Angabe -- es wird deshalb immer abgewiesen. Ein
+    ``name``-Schlüssel mit leerem String deklariert dagegen nichts (der Client hat
+    keinen Namen geschrieben), und eine Form, die keinen Namen erwartet, toleriert
+    ihn, ohne ihn zu lesen.
+    """
+    if key not in raw:
+        return False
+    value = raw[key]
+    if key == "name":
+        return bool(value.strip()) if isinstance(value, str) else True
+    if not isinstance(value, Mapping):
+        return True
+    if "name" not in value:
+        return True
+    nested = value["name"]
+    return bool(nested.strip()) if isinstance(nested, str) else True
+
+
+def _one_tool_name(form: ToolChoiceForm, raw: Mapping[str, Any], *, display: str) -> str:
+    """
+    Der eine Name einer Deklaration aus ihren beiden Schreibweisen.
+
+    ``function.name`` und das flache ``name`` sind *eine* Angabe in zwei
+    Schreibweisen. Ein **Widerspruch** ist ein ``400``, das den Pfad und beide
+    Namen nennt -- auf oberster Ebene wie auf Tool-Eintragsebene. Eine
+    **identische** Doppelung ist dagegen eine Angabe und wird akzeptiert
+    (dokumentiert im Modul-Docstring und in ``docs/system-map/objects.md``).
+    """
+    nested_source = raw.get("function")
+    nested = (
+        _declared_name(nested_source, "name", display=_join_scope(display, "function"))
+        if isinstance(nested_source, Mapping)
+        else ""
+    )
+    flat = _declared_name(raw, "name", display=display)
+
+    if nested and flat and nested != flat:
+        raise unsupported_tool_choice(
+            f"tool_choice declares two different tool names at "
+            f"{_join_scope(display, 'function.name') if nested else _join_scope(display, 'name')!r}: "
+            f"'function.name' is {nested!r} but the flat 'name' is {flat!r}; a named choice has "
+            "exactly one name, so both spellings must agree. A conflict is rejected instead of "
+            "letting either spelling win"
+        )
+    return nested or flat
+
+
+def _subset_node(raw: Mapping[str, Any], scope: str) -> Mapping[str, Any]:
+    """Das ``allowed_tools``-Objekt der gewählten Form (``scope`` ist Tabellenpfad)."""
+    if not scope:
+        return raw
+    nested = raw.get(scope)
+    return nested if isinstance(nested, Mapping) else {}
+
+
+def _translated_state(
+    form: ToolChoiceForm,
+    raw: Any,
     *,
     parallel_ok: bool,
 ) -> CanonicalToolChoice:
     """
-    Der ``allowed_tools``-Teilsatz aus **bereits gelesenen** ``mode``/``tools``-Werten.
+    Der kanonische Zustand, den die gewählte Tabellenzeile erzeugt.
 
-    Gilt für beide Formen: verschachtelt (``allowed_tools``-Objekt der Chat-Route)
-    und flach (``mode``/``tools`` auf oberster Ebene der Responses-Route).
+    Läuft **nach** :func:`_walk_declaration`: alle Schlüssel, Typen und Pflicht-
+    angaben sind zu diesem Zeitpunkt bereits geprüft, hier wird nur noch der
+    Zustand gebildet (``requires_call`` folgt aus der Zeile bzw. dem Teilmode).
     """
-    mode = MODE_AUTO if mode_value is _MISSING else mode_value
-    normalized_mode = mode.strip().lower() if isinstance(mode, str) else None
-    if normalized_mode not in _ALLOWED_MODES:
-        raise unsupported_tool_choice(
-            f"allowed_tools.mode {mode!r} is not supported; expected 'auto' or 'required'"
+    if isinstance(raw, str):
+        if form.mode == MODE_NAMED:
+            return CanonicalToolChoice(
+                mode=MODE_NAMED,
+                single_name=raw.strip(),
+                parallel_ok=parallel_ok,
+                requires_call=True,
+            )
+        return CanonicalToolChoice(
+            mode=form.mode,
+            parallel_ok=parallel_ok,
+            requires_call=form.mode == MODE_REQUIRED,
         )
 
-    listed = tools_value
-    if not isinstance(listed, list) or not listed:
-        raise unsupported_tool_choice(
-            "allowed_tools.tools must be a non-empty list of tool definitions"
+    if form.mode == MODE_NAMED:
+        return CanonicalToolChoice(
+            mode=MODE_NAMED,
+            single_name=_one_tool_name(form, raw, display=""),
+            parallel_ok=parallel_ok,
+            requires_call=True,
         )
 
-    names: list[str] = []
-    for tool in listed:
-        declared = _tool_name(tool)
-        if declared and declared not in names:
-            names.append(declared)
-    if not names:
-        raise unsupported_tool_choice("allowed_tools.tools contains no usable function name")
+    if form.mode == MODE_ALLOWED:
+        subset = _subset_node(raw, form.subset)
+        sub_mode = _normalized_text(subset.get("mode", MODE_AUTO))
+        prefix = f"{form.subset}.tools" if form.subset else "tools"
+        names: list[str] = []
+        for index, entry in enumerate(subset.get("tools") or []):
+            if not isinstance(entry, Mapping):
+                continue
+            declared = _one_tool_name(form, entry, display=f"{prefix}[{index}]")
+            if declared not in names:
+                names.append(declared)
+        return CanonicalToolChoice(
+            mode=MODE_ALLOWED,
+            allowed_names=tuple(names),
+            parallel_ok=parallel_ok,
+            requires_call=sub_mode == MODE_REQUIRED,
+        )
 
     return CanonicalToolChoice(
-        mode=MODE_ALLOWED,
-        allowed_names=tuple(names),
+        mode=form.mode, parallel_ok=parallel_ok, requires_call=form.mode == MODE_REQUIRED
+    )
+
+
+def translate_tool_choice(
+    raw: Any,
+    *,
+    parallel_tool_calls: Optional[bool] = None,
+) -> CanonicalToolChoice:
+    """
+    Schicht 1: die Rohangabe -> kanonischer Zustand ODER ``400`` (tabellengesteuert).
+
+    Dies ist der **einzige** Ort im Modul, der die Rohschlüssel der Client-Angabe
+    liest -- und er entscheidet nichts selbst: :func:`_select_form` wählt die
+    passende Zeile aus :data:`TOOL_CHOICE_FORMS`, :func:`_walk_declaration` prüft
+    deren Schlüssel, Typen, Pflichtangaben und Aufzählungen rekursiv, und
+    :func:`_translated_state` bildet daraus den Zustand. Eine weitere akzeptierte
+    Form ist deshalb eine Zeile, kein neuer Zweig.
+
+    ``parallel_tool_calls`` ist von der Wahl unabhängig und wird zuerst geprüft
+    (ein nicht-boolescher Wert ist ein ``400``, kein "unbegrenzt").
+
+    Raises:
+        ToolChoiceError: 400 ``unsupported_tool_choice``, dessen Meldung den
+        vollen Pfad und den erwarteten Typ nennt.
+    """
+    parallel_ok = allows_parallel_calls(parallel_tool_calls)
+
+    if isinstance(raw, str) and not raw.strip():
+        raise unsupported_tool_choice(
+            "tool_choice is an empty string after stripping; expected 'none', 'auto', "
+            "'required' or a tool name"
+        )
+
+    form, _shape = _select_form(raw)
+    if isinstance(raw, Mapping):
+        _walk_declaration(form, raw, scope="", display="")
+    return _translated_state(form, raw, parallel_ok=parallel_ok)
+
+
+def validate_canonical(state: Any) -> CanonicalToolChoice:
+    """
+    Schicht 2: kanonischer Zustand -> validierter Zustand (liest **keine** Rohdaten).
+
+    Geprüft wird ausschließlich die kanonische Struktur: ein bekannter ``mode``,
+    boolesche ``requires_call``/``parallel_ok``, ein Name genau bei ``named``,
+    eine nicht-leere Teilmenge genau bei ``allowed`` und die Aufrufpflicht, die
+    der Modus verlangt. Eine hereingereichte **Rohangabe** fällt bereits daran
+    auf, dass sie diese Felder nicht besitzt.
+
+    Raises:
+        ToolChoiceError: 400 ``unsupported_tool_choice`` bei widersprüchlichem Zustand.
+    """
+    mode = getattr(state, "mode", _MISSING)
+    single_name = getattr(state, "single_name", _MISSING)
+    allowed_names = getattr(state, "allowed_names", _MISSING)
+    parallel_ok = getattr(state, "parallel_ok", _MISSING)
+    requires_call = getattr(state, "requires_call", _MISSING)
+
+    if not isinstance(mode, str) or mode not in _CANONICAL_MODES:
+        raise unsupported_tool_choice(
+            f"canonical tool_choice state has mode {mode!r}; expected one of "
+            f"{list(_CANONICAL_MODES)}. A state without a canonical mode is not a tool choice"
+        )
+    if not isinstance(parallel_ok, bool):
+        raise unsupported_tool_choice(
+            f"canonical tool_choice state has parallel_ok {parallel_ok!r}; expected a boolean"
+        )
+    if not isinstance(requires_call, bool):
+        raise unsupported_tool_choice(
+            f"canonical tool_choice state has requires_call {requires_call!r}; expected a boolean"
+        )
+
+    names = tuple(allowed_names) if isinstance(allowed_names, (tuple, list)) else None
+    if names is None or any(not isinstance(name, str) or not name.strip() for name in names):
+        raise unsupported_tool_choice(
+            f"canonical tool_choice state has allowed_names {allowed_names!r}; expected a "
+            "sequence of non-empty tool names"
+        )
+
+    if mode == MODE_NAMED:
+        if not isinstance(single_name, str) or not single_name.strip():
+            raise unsupported_tool_choice(
+                f"canonical tool_choice state has mode 'named' but single_name {single_name!r}; "
+                "a named choice names exactly one tool"
+            )
+        if names:
+            raise unsupported_tool_choice(
+                f"canonical tool_choice state has mode 'named' and allowed_names {list(names)}; "
+                "a named choice and a subset are contradictory"
+            )
+    elif mode == MODE_ALLOWED:
+        if not names:
+            raise unsupported_tool_choice(
+                "canonical tool_choice state has mode 'allowed' but no allowed_names; expected "
+                "at least one permitted tool name"
+            )
+        if single_name is not None:
+            raise unsupported_tool_choice(
+                f"canonical tool_choice state has mode 'allowed' and single_name "
+                f"{single_name!r}; a subset and a single name are contradictory"
+            )
+    elif single_name is not None or names:
+        raise unsupported_tool_choice(
+            f"canonical tool_choice state has mode {mode!r} but also a name "
+            f"({single_name!r}) or allowed_names {list(names)}; that mode names no tool"
+        )
+
+    expected_requires_call = mode in (MODE_REQUIRED, MODE_NAMED)
+    if mode != MODE_ALLOWED and requires_call is not expected_requires_call:
+        raise unsupported_tool_choice(
+            f"canonical tool_choice state has mode {mode!r} with requires_call="
+            f"{requires_call!r}; expected {expected_requires_call!r}"
+        )
+
+    return CanonicalToolChoice(
+        mode=mode,
+        single_name=single_name,
+        allowed_names=names,
         parallel_ok=parallel_ok,
-        requires_call=normalized_mode == MODE_REQUIRED,
+        requires_call=requires_call,
     )
 
 
@@ -307,151 +1208,19 @@ def canonical_tool_choice(
     parallel_tool_calls: Optional[bool] = None,
 ) -> CanonicalToolChoice:
     """
-    Der EINE kanonische Normalisierer: liest die gesamte Client-Angabe gemeinsam.
+    Der öffentliche EINE Normalisierer: dünner Wrapper über beide Schichten.
 
-    Dies ist der einzige Ort im Modul, der die Rohschlüssel ``type``,
-    ``allowed_tools``, ``function``, ``name`` und ``mode`` liest. Alles wird
-    zusammen gelesen und gegen die dokumentierte Präzedenz geprüft, statt in
-    sequentiellen Zweigen jeweils nur die Schlüssel zu kennen, die der Zweig
-    gerade braucht -- genau daraus entstand die wiederkehrende Fehlerklasse.
-
-    Reihenfolge (erster Treffer gewinnt):
-
-      1. ``allowed_tools``-Schlüssel vorhanden -> ``type`` muss fehlen oder
-         ``allowed_tools`` sein; sonst 400, das beide nennt
-      2. sonst ``type == "allowed_tools"`` -> flache Form (``mode``/``tools``
-         auf oberster Ebene), Default ``mode: auto``
-      3. sonst ``type`` in ``auto``/``none``/``required`` (``strip`` + ``lower``)
-         -> einfache Wahl; ein Tool-Name daneben ist ein Konflikt
-      4. sonst ``type`` fehlt oder ``function`` -> benannte Wahl, Name Pflicht
-      5. sonst hosted -> 400 als hosted benannt; sonst unbekannt -> 400
-         ``unknown tool_choice type``
-
-    ``parallel_tool_calls`` wird zuerst geprüft (unabhängig von der Wahl); ein
-    nicht-boolescher Wert ist ein 400, kein "unbegrenzt". ``None`` als
-    ``tool_choice`` ist ``auto`` -- der Vertrag vor der Durchsetzung.
+    ``translate_tool_choice`` wertet die Tabelle aus (einziger Rohleser),
+    ``validate_canonical`` prüft den resultierenden Zustand. Bestehende Aufrufer
+    und Suiten bleiben damit unverändert; die Rohschlüssel liest ausschließlich
+    die tabellengesteuerte Übersetzung, die sie in **einem** Zug
+    (:func:`_declaration_shape`) aufnimmt.
 
     Raises:
-        ToolChoiceError: 400 ``unsupported_tool_choice``, dessen Meldung den
-        Konflikt benennt.
+        ToolChoiceError: 400 ``unsupported_tool_choice`` aus beiden Schichten.
     """
-    parallel_ok = allows_parallel_calls(parallel_tool_calls)
-
-    if raw is None:
-        return CanonicalToolChoice(mode=MODE_AUTO, parallel_ok=parallel_ok)
-
-    if isinstance(raw, str):
-        choice = raw.strip()
-        if not choice:
-            raise unsupported_tool_choice(
-                "tool_choice is an empty string; expected 'none', 'auto', 'required' "
-                "or a tool name"
-            )
-        lowered = choice.lower()
-        if lowered in (MODE_NONE, MODE_AUTO, MODE_REQUIRED):
-            return CanonicalToolChoice(
-                mode=lowered,
-                parallel_ok=parallel_ok,
-                requires_call=lowered == MODE_REQUIRED,
-            )
-        return CanonicalToolChoice(
-            mode=MODE_NAMED,
-            single_name=choice,
-            parallel_ok=parallel_ok,
-            requires_call=True,
-        )
-
-    if not isinstance(raw, dict):
-        raise unsupported_tool_choice(
-            f"tool_choice has unsupported type {type(raw).__name__}; "
-            "expected a string or an object"
-        )
-
-    # Die gesamte Angabe auf einmal lesen: Typ, Name, Teilmenge, Flachfelder.
-    raw_type = raw.get("type", _MISSING)
-    nested_allowed = raw.get("allowed_tools", _MISSING)
-    declared_name = _declared_tool_name(raw.get("function"), raw.get("name"))
-    flat_mode = raw.get("mode", _MISSING)
-    flat_tools = raw.get("tools", _MISSING)
-
-    has_type = raw_type is not _MISSING
-    normalized_type = raw_type.strip().lower() if isinstance(raw_type, str) else None
-    has_allowed_key = nested_allowed is not _MISSING
-
-    # Stufe 1: Der Schlüssel ``allowed_tools`` verlangt einen fehlenden oder
-    # passenden Typ. Ein fremder Typ ist ein Widerspruch, keine Rangfolge.
-    if has_allowed_key:
-        if has_type and normalized_type != "allowed_tools":
-            raise unsupported_tool_choice(
-                f"tool_choice type {_shown_type(raw_type)!r} must not carry 'allowed_tools'; "
-                "use type 'allowed_tools' to restrict the choice to a subset"
-            )
-        if declared_name:
-            raise unsupported_tool_choice(
-                "tool_choice carries 'allowed_tools' beside a tool name "
-                f"({declared_name!r}); a subset and a single name are contradictory"
-            )
-        if not isinstance(nested_allowed, dict):
-            raise unsupported_tool_choice(
-                "tool_choice 'allowed_tools' must be an object with 'mode' and 'tools'"
-            )
-        return _parse_allowed_tools(
-            nested_allowed.get("mode", _MISSING),
-            nested_allowed.get("tools", _MISSING),
-            parallel_ok=parallel_ok,
-        )
-
-    # Stufe 2: ``type == "allowed_tools"`` -> flache Form auf oberster Ebene.
-    if normalized_type == "allowed_tools":
-        if declared_name:
-            raise unsupported_tool_choice(
-                "tool_choice type 'allowed_tools' must not carry a tool name "
-                f"({declared_name!r}); list it under 'tools' instead"
-            )
-        return _parse_allowed_tools(flat_mode, flat_tools, parallel_ok=parallel_ok)
-
-    # Stufe 3: einfache Wahlen, case-insensitiv; kein Tool-Name daneben.
-    if normalized_type in (MODE_AUTO, MODE_NONE, MODE_REQUIRED):
-        if declared_name:
-            raise unsupported_tool_choice(
-                f"tool_choice type {normalized_type!r} must not carry a tool name "
-                f"(got {declared_name!r}); use type 'function' to name exactly one tool"
-            )
-        return CanonicalToolChoice(
-            mode=normalized_type,
-            parallel_ok=parallel_ok,
-            requires_call=normalized_type == MODE_REQUIRED,
-        )
-
-    # Stufe 4: fehlender Typ oder ``function`` -> benannte Wahl, Name erforderlich.
-    if not has_type or normalized_type == "function":
-        if not declared_name:
-            raise unsupported_tool_choice(
-                "tool_choice object names no tool; expected "
-                '{"type": "function", "function": {"name": ...}}'
-            )
-        return CanonicalToolChoice(
-            mode=MODE_NAMED,
-            single_name=declared_name,
-            parallel_ok=parallel_ok,
-            requires_call=True,
-        )
-
-    # Stufe 5: ein Nicht-String-Typ ist kein "kein Typ"; hosted und unbekannt
-    # werden unterschiedlich benannt, damit die Meldung den Grund trägt.
-    if not isinstance(raw_type, str):
-        raise unsupported_tool_choice(
-            f"unknown tool_choice type {raw_type!r}; expected a string such as "
-            "'auto', 'none', 'required', 'function' or 'allowed_tools'"
-        )
-    if normalized_type in _HOSTED_TOOL_TYPES:
-        raise unsupported_tool_choice(
-            f"tool_choice type {normalized_type!r} names a hosted tool that this proxy does "
-            "not emulate; only function tools are supported"
-        )
-    raise unsupported_tool_choice(
-        f"unknown tool_choice type {normalized_type!r}; expected 'auto', 'none', 'required', "
-        "'function', 'allowed_tools' or no type at all"
+    return validate_canonical(
+        translate_tool_choice(raw, parallel_tool_calls=parallel_tool_calls)
     )
 
 
@@ -742,10 +1511,14 @@ __all__ = [
     "CanonicalToolChoice",
     "ToolChoiceDecision",
     "ToolPlan",
+    "ToolChoiceForm",
+    "TOOL_CHOICE_FORMS",
     "tool_choice_violation",
     "unsupported_tool_choice",
     "normalize_parallel_tool_calls",
     "allows_parallel_calls",
+    "translate_tool_choice",
+    "validate_canonical",
     "canonical_tool_choice",
     "normalize_tool_choice",
     "plan_tools",

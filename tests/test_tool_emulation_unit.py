@@ -1,6 +1,7 @@
 import json
 import pytest
 
+from academicai.tool_choice_enforcement import normalize_tool_choice
 from academicai.tool_emulation import (
     _compact_tool_def,
     _format_param_type,
@@ -147,6 +148,11 @@ def test_compact_tool_def_shallow_objects_and_optionality():
 # 2. Hard enforcement of tool_choice
 # ---------------------------------------------------------------------------
 
+# Every case below drives the emulation the way the request pipeline does: the
+# raw client declaration is normalized once via ``normalize_tool_choice`` (the
+# canonical path) and only that state reaches the prompt builder. The builder is
+# not a second, weaker interpreter of ``type``/``function``/``name``.
+
 SAMPLE_TOOLS = [
     {
         "type": "function",
@@ -176,13 +182,16 @@ SAMPLE_TOOLS = [
 
 
 def test_tool_choice_required_enforcement():
-    prompt = build_json_mode_system_prompt(SAMPLE_TOOLS, tool_choice="required")
+    choice = normalize_tool_choice("required")
+    assert choice.mode == "required"
+
+    prompt = build_json_mode_system_prompt(SAMPLE_TOOLS, tool_choice=choice)
     assert "MANDATORY" in prompt
     assert '{"action": "respond"}' in prompt
     assert "FORBIDDEN" in prompt
 
     msgs = [{"role": "user", "content": "Tell me a joke"}]
-    injected = inject_tools_into_messages(msgs, SAMPLE_TOOLS, tool_choice="required")
+    injected = inject_tools_into_messages(msgs, SAMPLE_TOOLS, tool_choice=choice)
     assert injected[0]["role"] == "system"
     assert "MANDATORY" in injected[0]["content"]
     assert injected[-1]["role"] == "user"
@@ -191,7 +200,10 @@ def test_tool_choice_required_enforcement():
 
 
 def test_tool_choice_specific_tool_dict_enforcement():
-    choice = {"type": "function", "function": {"name": "lookup_user"}}
+    choice = normalize_tool_choice({"type": "function", "function": {"name": "lookup_user"}})
+    assert choice.mode == "named"
+    assert choice.name == "lookup_user"
+
     prompt = build_json_mode_system_prompt(SAMPLE_TOOLS, tool_choice=choice)
     assert "lookup_user" in prompt
     assert "MANDATORY" in prompt or "SPECIFIC TOOL" in prompt
@@ -204,20 +216,28 @@ def test_tool_choice_specific_tool_dict_enforcement():
 
 
 def test_tool_choice_specific_tool_str_enforcement():
-    prompt = build_json_mode_system_prompt(SAMPLE_TOOLS, tool_choice="lookup_user")
+    choice = normalize_tool_choice("lookup_user")
+    assert choice.mode == "named"
+    assert choice.name == "lookup_user"
+
+    prompt = build_json_mode_system_prompt(SAMPLE_TOOLS, tool_choice=choice)
     assert "lookup_user" in prompt
     assert "FORBIDDEN" in prompt
 
     msgs = [{"role": "user", "content": "Find user 42"}]
-    injected = inject_tools_into_messages(msgs, SAMPLE_TOOLS, tool_choice="lookup_user")
+    injected = inject_tools_into_messages(msgs, SAMPLE_TOOLS, tool_choice=choice)
     assert "lookup_user" in injected[-1]["content"]
 
 
 def test_tool_choice_auto_and_none():
-    prompt_auto = build_json_mode_system_prompt(SAMPLE_TOOLS, tool_choice="auto")
+    auto_choice = normalize_tool_choice("auto")
+    assert auto_choice.mode == "auto"
+    prompt_auto = build_json_mode_system_prompt(SAMPLE_TOOLS, tool_choice=auto_choice)
     assert "MANDATORY" not in prompt_auto
 
-    prompt_none = build_json_mode_system_prompt(SAMPLE_TOOLS, tool_choice="none")
+    none_choice = normalize_tool_choice("none")
+    assert none_choice.mode == "none"
+    prompt_none = build_json_mode_system_prompt(SAMPLE_TOOLS, tool_choice=none_choice)
     assert "MUST NOT call any tools" in prompt_none
 
 

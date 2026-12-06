@@ -40,6 +40,34 @@ subset, and ``parallel_tool_calls`` is validated first because it is independent
 of the choice itself. Every case in the totality cross product therefore has one
 declared outcome, not "whatever comes out".
 
+Key ownership (added by T1c)
+----------------------------
+Reading the keys a level *knows* is not enough: whatever a level does not know it
+silently ignores. The restructure therefore also pins, per accepted form, the
+exact top-level key set the form owns. Every key outside that set is a 400 that
+names the offending key *and* the permitted keys:
+
+    string form (``"auto"``/``"none"``/``"required"``/tool name)   no keys at all
+    ``{"type": "function", "function": {...}, "name": ...}``        type, function, name
+    ``{"type": "allowed_tools", "mode": ..., "tools": ...}``        type, mode, tools
+    ``{"allowed_tools": {...}}``                                    allowed_tools, type
+    ``{"name": ...}`` / ``{"function": {...}}``                     name, function
+
+Consequences the totality cross product of T1b never combined:
+
+* ``mode``/``tools`` are legal at level 2 only; beside ``auto``/``none``/
+  ``required`` or beside the ``allowed_tools`` key they are a 400, not a subset.
+* A flat ``name`` beside ``function.name`` is the same declaration and must
+  agree; disagreeing names are a 400 naming both, because the second name was
+  silently dropped before.
+* ``allowed_tools.tools`` is all-or-nothing: a single unusable entry (non-object,
+  nameless, hosted tool type) rejects the whole subset instead of being dropped,
+  and duplicate names are deduplicated in order (one declared subset, not a set
+  that depends on iteration).
+* ``academicai.tool_emulation`` must consume the canonical state; reading
+  ``function``/``name`` off the raw client dict there is a second, weaker
+  interpretation of the same request.
+
 The module is imported lazily through :func:`canonical` so every test fails on
 its own with an ``AttributeError`` while the canonical function does not exist
 (the intended Red), instead of collapsing the whole file into a collection
@@ -204,6 +232,25 @@ def declared_name(container: Any) -> str | None:
     if isinstance(name, str) and name.strip():
         return name.strip()
     return None
+
+
+def name_declarations(container: Any) -> tuple[str, str]:
+    """
+    Both spellings of the single name: ``(function.name, flat name)``, empty when absent.
+
+    A named choice has exactly one name; the two spellings therefore have to
+    agree. Kept separately, because collapsing them (nested first) is precisely
+    how the second name was dropped.
+    """
+    if not isinstance(container, dict):
+        return ("", "")
+    nested = container.get("function")
+    nested_name = nested.get("name") if isinstance(nested, dict) else None
+    flat_name = container.get("name")
+    return (
+        nested_name.strip() if isinstance(nested_name, str) and nested_name.strip() else "",
+        flat_name.strip() if isinstance(flat_name, str) and flat_name.strip() else "",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -464,6 +511,9 @@ ALLOWED_AXIS: list[tuple[str, dict[str, Any]]] = [
             }
         },
     ),
+    # T1c hygiene axis: every entry must be a usable function declaration.
+    ("allowed-junk-strings", {"allowed_tools": {"mode": "auto", "tools": [1, "x", None, FN_ALPHA]}}),
+    ("allowed-junk-hosted", {"allowed_tools": {"mode": "auto", "tools": [{"type": "web_search"}, FN_ALPHA]}}),
     ("allowed-invalid-mode", {"allowed_tools": {"mode": "sometimes", "tools": [FN_ALPHA]}}),
 ]
 
@@ -480,6 +530,31 @@ PARALLEL_AXIS: list[tuple[str, Any]] = [
     ("parallel-true", True),
     ("parallel-false", False),
     ("parallel-non-bool", "x"),
+]
+
+# T1c axis: the flat ``mode``/``tools`` pair must be legal at level 2 only. These
+# patches sit at the top level next to every ``type`` variant, so a branch that
+# reads ``tools`` without checking the level silently widens a subset.
+FLAT_AXIS: list[tuple[str, dict[str, Any]]] = [
+    ("flat-absent", {}),
+    ("flat-mode", {"mode": "required"}),
+    ("flat-tools", {"tools": [FN_ALPHA]}),
+    ("flat-mode-and-tools", {"mode": "required", "tools": [FN_ALPHA]}),
+]
+
+# T1c axis: one name in two spellings. Nested-first collapsing dropped the second.
+DUAL_NAME_AXIS: list[tuple[str, dict[str, Any]]] = [
+    ("dual-absent", {}),
+    ("dual-agreeing", {"name": "alpha"}),
+    ("dual-conflicting", {"name": "beta"}),
+]
+
+# T1c axis: an unusable entry in ``allowed_tools.tools`` poisons the whole subset.
+ALLOWED_ENTRY_AXIS: list[tuple[str, dict[str, Any]]] = [
+    ("entries-usable", {"allowed_tools": {"mode": "auto", "tools": [FN_ALPHA]}}),
+    ("entries-duplicate", {"allowed_tools": {"mode": "auto", "tools": [FN_ALPHA, FN_ALPHA, FN_BETA]}}),
+    ("entries-hosted", {"allowed_tools": {"mode": "auto", "tools": [{"type": "web_search"}, FN_ALPHA]}}),
+    ("entries-scalars", {"allowed_tools": {"mode": "auto", "tools": [1, "x", None, FN_ALPHA]}}),
 ]
 
 
@@ -515,6 +590,25 @@ def shown_type(value: Any) -> str:
     return value.strip().lower() if isinstance(value, str) else str(value)
 
 
+def usable_allowed_entry(tool: Any) -> bool:
+    """
+    Whether one ``allowed_tools.tools`` entry is a usable function declaration.
+
+    All-or-nothing (T1c): a subset is a promise about *which* tools may run, so a
+    single entry the proxy cannot emulate poisons the whole promise. Dropping it
+    would silently widen the subset, which is the defect class under test.
+    """
+    if not isinstance(tool, dict):
+        return False
+    declared_type = tool.get("type", "function")
+    if not isinstance(declared_type, str):
+        return False
+    actual_type = declared_type.strip().lower()
+    if actual_type not in ("", "function"):
+        return False
+    return bool(declared_name(tool))
+
+
 def allowed_state(spec: Any, parallel_ok: bool) -> Expected:
     """Evaluate an ``allowed_tools`` subset spec (nested or flat) independently."""
     if not isinstance(spec, dict):
@@ -531,11 +625,12 @@ def allowed_state(spec: Any, parallel_ok: bool) -> Expected:
 
     names: list[str] = []
     for tool in tools:
+        if not usable_allowed_entry(tool):
+            return error("tools")
         name = declared_name(tool)
-        if name and name not in names:
+        assert name is not None
+        if name not in names:  # dedupe, keeping the client's order
             names.append(name)
-    if not names:
-        return error("name")
 
     return state(
         "allowed",
@@ -545,13 +640,61 @@ def allowed_state(spec: Any, parallel_ok: bool) -> Expected:
     )
 
 
+# The keys each accepted form owns at the top level. Anything else is a 400 that
+# names the stray key and this set; a level that only reads what it knows would
+# silently drop it (T1c).
+OWNED_KEYS_SIMPLE = frozenset({"type"})
+OWNED_KEYS_FLAT_ALLOWED = frozenset({"type", "mode", "tools"})
+OWNED_KEYS_NESTED_ALLOWED = frozenset({"allowed_tools", "type"})
+OWNED_KEYS_NAMED = frozenset({"type", "function", "name"})
+
+
+def declared_keys(raw: dict[str, Any]) -> frozenset[str]:
+    """
+    The top-level keys that actually *declare* something.
+
+    A ``function``/``name`` key without a usable name declares nothing (T1b pins
+    that an empty name is not a named choice), so it is not a stray key either:
+    ownership is judged on declarations, not on key presence.
+    """
+    present = set(raw)
+    if not (declared_name(raw) or ""):
+        present -= {"function", "name"}
+    return frozenset(present)
+
+
+def owned_keys_for(raw: dict[str, Any]) -> frozenset[str] | None:
+    """
+    The top-level key set the selected form owns, or ``None`` when the form is not
+    determinable (hosted, unknown, non-string type: those are errors on their own).
+
+    Ownership is only judged for a form the object actually selects; an
+    undeterminable form is reported as such rather than guessed from its keys.
+    """
+    raw_type = raw.get("type", _ABSENT)
+    normalized = raw_type.strip().lower() if isinstance(raw_type, str) else None
+    if "allowed_tools" in raw:
+        return OWNED_KEYS_NESTED_ALLOWED
+    if normalized == "allowed_tools":
+        return OWNED_KEYS_FLAT_ALLOWED
+    if normalized in SIMPLE_MODES:
+        return OWNED_KEYS_SIMPLE
+    if raw_type is _ABSENT or normalized == "function":
+        return OWNED_KEYS_NAMED
+    return None
+
+
 def oracle(raw: dict[str, Any], *, parallel: Any) -> Expected:
     """
     Independent restatement of the documented precedence for one raw object.
 
-    Order: parallel_tool_calls first (it is independent of the choice), then
+    Order: parallel_tool_calls first (it is independent of the choice), then the
     levels 1..5, and within a level the type conflict before the name conflict
-    before the subset conflict. Returns the declared outcome, never a guess.
+    before the subset conflict. If a level would *accept* the object, its form's
+    key ownership is applied last: an accepted form owns a fixed top-level key
+    set, and any other key turns the acceptance into a 400 naming it. That gate is
+    what makes ``{"type": "required", "tools": [...]}`` a conflict instead of a
+    silently widened subset. Returns the declared outcome, never a guess.
     """
     if parallel is not _ABSENT and not isinstance(parallel, bool):
         return error("parallel_tool_calls")
@@ -559,7 +702,40 @@ def oracle(raw: dict[str, Any], *, parallel: Any) -> Expected:
 
     raw_type = raw.get("type", _ABSENT)
     normalized = raw_type.strip().lower() if isinstance(raw_type, str) else None
-    name = declared_name(raw)
+    nested_name, flat_name = name_declarations(raw)
+    has_allowed_key = "allowed_tools" in raw
+
+    # One name, two spellings: nested-first collapsing is how the second name was
+    # dropped, so disagreement is a conflict rather than a silent precedence.
+    if nested_name and flat_name and nested_name != flat_name:
+        return error("name", nested_name, flat_name)
+    name = nested_name or flat_name
+
+    accepted = resolve_level(
+        raw, raw_type=raw_type, normalized=normalized, name=name, parallel_ok=parallel_ok
+    )
+
+    # Key ownership: only an *accepted* form has to account for its keys. A form
+    # that is already a conflict names that conflict, not a leftover key.
+    if accepted.kind == "state":
+        owned = owned_keys_for(raw)
+        if owned is not None:
+            stray = sorted(declared_keys(raw) - owned)
+            if stray:
+                return error(stray[0], *sorted(owned))
+
+    return accepted
+
+
+def resolve_level(
+    raw: dict[str, Any],
+    *,
+    raw_type: Any,
+    normalized: str | None,
+    name: str,
+    parallel_ok: bool,
+) -> Expected:
+    """Levels 1..5 of the documented precedence, without the ownership gate."""
     has_allowed_key = "allowed_tools" in raw
 
     # Level 1: the allowed_tools key requires an absent or allowed_tools type.
@@ -608,6 +784,28 @@ TOTALITY_CASES = [
     for parallel_id, parallel in PARALLEL_AXIS
 ]
 
+# The T1c axes, crossed separately: the T1b product above has no flat ``mode``/
+# ``tools``, no second name spelling and no unusable ``allowed_tools`` entry, which
+# is exactly why those combinations were never interpreted. ``parallel`` is
+# reduced to two poles here because the full axis is already covered above.
+EXTENDED_PARALLEL_AXIS: list[tuple[str, Any]] = [
+    ("parallel-absent", _ABSENT),
+    ("parallel-false", False),
+]
+
+EXTENDED_TOTALITY_CASES = [
+    pytest.param(
+        {**type_patch, **flat_patch, **dual_name_patch, **entries_patch},
+        parallel,
+        id=f"{type_id}--{flat_id}--{dual_id}--{entries_id}--{parallel_id}",
+    )
+    for type_id, type_patch in TYPE_AXIS
+    for flat_id, flat_patch in FLAT_AXIS
+    for dual_id, dual_name_patch in DUAL_NAME_AXIS
+    for entries_id, entries_patch in ALLOWED_ENTRY_AXIS
+    for parallel_id, parallel in EXTENDED_PARALLEL_AXIS
+]
+
 
 def check_case(raw: dict[str, Any], parallel: Any, expected: Expected) -> None:
     """Assert one declared outcome, and that the normalizer never rewrites its input."""
@@ -641,6 +839,34 @@ def test_c_cross_product_covers_the_full_axes():
     assert len({case.id for case in TOTALITY_CASES}) == len(TOTALITY_CASES)
 
 
+def test_c_extended_cross_product_covers_the_full_axes():
+    """Guard: the T1c axes are crossed completely as well, without duplicate ids."""
+    assert len(EXTENDED_TOTALITY_CASES) == (
+        len(TYPE_AXIS) * len(FLAT_AXIS) * len(DUAL_NAME_AXIS) * len(ALLOWED_ENTRY_AXIS)
+        * len(EXTENDED_PARALLEL_AXIS)
+    )
+    assert len({case.id for case in EXTENDED_TOTALITY_CASES}) == len(EXTENDED_TOTALITY_CASES)
+
+
+def test_c_extended_axes_are_actually_new():
+    """Non-vacuity: each added axis must contribute at least one positive and one negative case."""
+    outcomes = [oracle(raw, parallel=parallel) for raw, parallel in (case.values for case in EXTENDED_TOTALITY_CASES)]
+    assert any(outcome.kind == "state" for outcome in outcomes), "the extended axes yield no valid case"
+    assert any(outcome.kind == "error" for outcome in outcomes), "the extended axes yield no 400 case"
+
+    # Each axis must flip the outcome against its own probe, so none is dead weight.
+    probes = (
+        ("flat mode/tools", FLAT_AXIS, {"type": "required"}),
+        ("dual name spelling", DUAL_NAME_AXIS, {"type": "function", "function": {"name": "alpha"}}),
+        ("allowed_tools entries", ALLOWED_ENTRY_AXIS, {}),
+    )
+    for label, axis, base in probes:
+        kinds = {oracle({**base, **patch}, parallel=_ABSENT).kind for _, patch in axis}
+        assert kinds == {"state", "error"}, (
+            f"the {label} axis does not separate a valid from a rejected combination: {kinds}"
+        )
+
+
 @pytest.mark.parametrize("raw,parallel", TOTALITY_CASES)
 def test_c_every_combination_lands_in_its_declared_outcome(raw, parallel):
     """
@@ -649,6 +875,19 @@ def test_c_every_combination_lands_in_its_declared_outcome(raw, parallel):
     The expectation is declared by :func:`oracle` from the axes, so a branch that
     reads only its own keys cannot satisfy the cases where another axis already
     decided the outcome.
+    """
+    check_case(raw, parallel, oracle(raw, parallel=parallel))
+
+
+@pytest.mark.parametrize("raw,parallel", EXTENDED_TOTALITY_CASES)
+def test_c_extended_combinations_land_in_their_declared_outcome(raw, parallel):
+    """
+    The T1c cross product: flat ``mode``/``tools``, a second name spelling and
+    unusable ``allowed_tools`` entries, each crossed with every ``type``.
+
+    Every one of these combinations was silently interpreted before: ``tools``
+    beside a simple type widened the subset to all tools, a flat ``name`` beside
+    ``function.name`` was dropped, and junk entries vanished from the list.
     """
     check_case(raw, parallel, oracle(raw, parallel=parallel))
 
@@ -775,17 +1014,407 @@ def test_d_empty_string_choice_is_rejected():
 
 
 # ---------------------------------------------------------------------------
-# E) The canonical function is the only place reading the raw keys
+# E) Key ownership — every accepted form declares its exact top-level key set
 # ---------------------------------------------------------------------------
 
-RAW_CHOICE_KEYS = frozenset({"type", "allowed_tools", "function", "name", "mode"})
+# (id, a valid example of the form, the top-level key set the form owns, its mode)
+KEY_OWNERSHIP_TABLE: list[tuple[str, dict[str, Any], frozenset[str], str]] = [
+    ("simple-object", {"type": "required"}, OWNED_KEYS_SIMPLE, "required"),
+    (
+        "simple-object-auto",
+        {"type": "auto"},
+        OWNED_KEYS_SIMPLE,
+        "auto",
+    ),
+    (
+        "flat-allowed",
+        {"type": "allowed_tools", "mode": "auto", "tools": [FN_ALPHA]},
+        OWNED_KEYS_FLAT_ALLOWED,
+        "allowed",
+    ),
+    (
+        "nested-allowed",
+        {"allowed_tools": {"mode": "auto", "tools": [FN_ALPHA]}},
+        OWNED_KEYS_NESTED_ALLOWED,
+        "allowed",
+    ),
+    (
+        "named-nested",
+        {"type": "function", "function": {"name": "alpha"}},
+        OWNED_KEYS_NAMED,
+        "named",
+    ),
+    (
+        "named-nested-plus-alias",
+        {"type": "function", "function": {"name": "alpha"}, "name": "alpha"},
+        OWNED_KEYS_NAMED,
+        "named",
+    ),
+    ("named-typeless", {"name": "alpha"}, OWNED_KEYS_NAMED, "named"),
+    ("named-typeless-function", {"function": {"name": "alpha"}}, OWNED_KEYS_NAMED, "named"),
+]
+
+# The string form is not an object at all: it owns no keys, so *any* extra key is
+# unrepresentable. Pinned by test_e_string_form_has_no_keys.
+
+
+@pytest.mark.parametrize(
+    "form_id,raw,owned,expected_mode",
+    KEY_OWNERSHIP_TABLE,
+    ids=[form_id for form_id, *_ in KEY_OWNERSHIP_TABLE],
+)
+def test_e_key_ownership_accepts_exactly_the_declared_key_set(form_id, raw, owned, expected_mode):
+    """Positive control: the declared key set of a form is accepted as declared."""
+    state_ = canonical(copy.deepcopy(raw))
+
+    assert set(raw) <= owned, (
+        f"{form_id}: its own example uses {sorted(set(raw) - owned)}, outside the ownership "
+        f"set {sorted(owned)}"
+    )
+    assert state_.mode == expected_mode, (
+        f"{form_id}: expected mode {expected_mode!r}, got {state_.mode!r}"
+    )
+
+
+# A realistic value per key, so a stray key is the shape a client would actually
+# send rather than a placeholder that could be rejected for its value instead.
+STRAY_VALUES: dict[str, Any] = {
+    "mode": "required",
+    "tools": [FN_BETA],
+    "name": "beta",
+    "type": "function",
+    "function": {"name": "beta"},
+    "functoin": {"name": "beta"},
+    "allowed_tool": {"mode": "auto", "tools": [FN_BETA]},
+}
+
+
+@pytest.mark.parametrize(
+    "form_id,raw,owned,expected_mode",
+    KEY_OWNERSHIP_TABLE,
+    ids=[form_id for form_id, *_ in KEY_OWNERSHIP_TABLE],
+)
+@pytest.mark.parametrize("stray_key", sorted(STRAY_VALUES))
+def test_e_key_ownership_rejects_every_key_outside_the_form(form_id, raw, owned, expected_mode, stray_key):
+    """
+    Negative control: a key the form does not own is a 400 naming it and the form's keys.
+
+    This is the structural rule the six review rounds kept missing: a level that
+    reads only its own keys never notices a key another level would have consumed.
+    """
+    if stray_key in owned:
+        pytest.skip(f"{form_id} owns {stray_key!r}; it is not a stray key for this form")
+
+    polluted = {**copy.deepcopy(raw), stray_key: copy.deepcopy(STRAY_VALUES[stray_key])}
+    message = expect_400(
+        lambda: canonical(polluted),
+        needs=(stray_key,),
+        where=f"{form_id} with an extra {stray_key!r}",
+    )
+    named_owned = [key for key in owned if key in message.lower()]
+    assert named_owned or "permitted" in message.lower() or "expected" in message.lower(), (
+        f"{form_id}: the 400 for {stray_key!r} must name the permitted keys {sorted(owned)}; "
+        f"message was {message!r}"
+    )
+
+
+def test_e_string_form_has_no_keys():
+    """
+    The string form declares nothing but itself.
+
+    It owns no top-level key set, so any additional key is unrepresentable: the
+    same value has to be spelled as an object, and that object's form then owns a
+    fixed key set (asserted above).
+    """
+    assert_canonical_state(canonical("auto"), mode="auto")
+    assert_canonical_state(canonical("alpha"), mode="named", single_name="alpha", requires_call=True)
+
+    # Wrapping the string form in an object that adds keys does not make them legal:
+    # it selects the simple/named form, whose ownership set excludes them.
+    expect_400(lambda: canonical({"type": "auto", "tools": [FN_ALPHA]}), needs=("tools",))
+    expect_400(lambda: canonical({"type": "alpha", "tools": [FN_ALPHA]}), needs=("tools",))
+
+
+def test_e_key_ownership_typo_keys_are_rejected_with_a_named_reason():
+    """A typo is not a silently ignored key; the message has to carry it."""
+    for form_id, raw, _owned, _mode in KEY_OWNERSHIP_TABLE:
+        for typo in ("functoin", "allowed_tool", "modes"):
+            if typo in raw:
+                continue
+            expect_400(
+                lambda typo=typo, raw=raw: canonical({**copy.deepcopy(raw), typo: "x"}),
+                needs=(typo,),
+                where=f"{form_id} with typo key {typo!r}",
+            )
+
+
+def test_e_flat_mode_and_tools_are_legal_only_at_level_2():
+    """
+    ``mode``/``tools`` belong to the flat ``allowed_tools`` form alone.
+
+    ``{"type": "required", "tools": [a]}`` is *not* a subset over all tools: the
+    subset was silently widened because the level-2 fields were read late. Every
+    level that does not own the pair must reject it.
+    """
+    expect_400(
+        lambda: canonical({"type": "required", "tools": [FN_ALPHA]}),
+        needs=("tools",),
+        where="required beside tools",
+    )
+    expect_400(
+        lambda: canonical({"type": "auto", "mode": "required"}),
+        needs=("mode",),
+        where="auto beside mode",
+    )
+    expect_400(
+        lambda: canonical({"type": "none", "tools": [FN_ALPHA]}),
+        needs=("tools",),
+        where="none beside tools",
+    )
+    expect_400(
+        lambda: canonical(
+            {
+                "type": "function",
+                "function": {"name": "alpha"},
+                "mode": "required",
+                "tools": [FN_ALPHA],
+            }
+        ),
+        needs=("mode",),
+        where="named choice beside the flat subset fields",
+    )
+    expect_400(
+        lambda: canonical({"allowed_tools": {"mode": "auto", "tools": [FN_ALPHA]}, "mode": "required"}),
+        needs=("mode",),
+        where="nested allowed_tools beside a flat mode",
+    )
+    expect_400(
+        lambda: canonical({"allowed_tools": {"mode": "auto", "tools": [FN_ALPHA]}, "tools": [FN_BETA]}),
+        needs=("tools",),
+        where="nested allowed_tools beside flat tools",
+    )
+
+
+def test_e_flat_form_stays_valid_with_exactly_its_own_keys():
+    """Positive control for the level-2 rule: the flat pair is legal where it belongs."""
+    flat = canonical({"type": "allowed_tools", "mode": "required", "tools": [FN_ALPHA]})
+
+    assert_canonical_state(flat, mode="allowed", allowed_names=("alpha",), requires_call=True)
+
+
+# ---------------------------------------------------------------------------
+# F) Dual names and allowed_tools hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_f_a_conflicting_second_name_is_rejected():
+    """
+    ``function.name`` and flat ``name`` are one name in two spellings.
+
+    Nested-first reading dropped the flat one, so this pins that disagreement is a
+    conflict naming both names, not a silent precedence.
+    """
+    message = expect_400(
+        lambda: canonical({"type": "function", "function": {"name": "alpha"}, "name": "beta"}),
+        needs=("name", "alpha", "beta"),
+        where="function.name=alpha + name=beta",
+    )
+    assert message
+
+
+def test_f_agreeing_second_name_is_valid():
+    """Positive control: the same name twice is one declaration, not a conflict."""
+    state_ = canonical({"type": "function", "function": {"name": "alpha"}, "name": "alpha"})
+
+    assert_canonical_state(state_, mode="named", single_name="alpha", requires_call=True)
+
+
+def test_f_allowed_tools_rejects_every_unusable_entry():
+    """
+    A subset is all-or-nothing.
+
+    ``[{"type": "web_search"}, alpha]`` used to drop the hosted entry and keep
+    alpha, which silently *widened* what the client allowed. The same goes for a
+    scalar, a nameless declaration and a hosted tool.
+    """
+    for tools, label in (
+        ([{"type": "web_search"}, FN_ALPHA], "hosted beside a function"),
+        ([1, "x", None, FN_ALPHA], "scalars beside a function"),
+        ([{"type": "function"}, FN_ALPHA], "nameless beside a function"),
+        ([{"type": "function", "function": {}}, FN_ALPHA], "empty name beside a function"),
+        ([FN_ALPHA, "alpha"], "bare string beside a function"),
+    ):
+        expect_400(
+            lambda tools=tools: canonical({"type": "allowed_tools", "tools": tools}),
+            needs=("tools",),
+            where=f"flat allowed_tools with {label}",
+        )
+        expect_400(
+            lambda tools=tools: canonical({"allowed_tools": {"mode": "auto", "tools": tools}}),
+            needs=("tools",),
+            where=f"nested allowed_tools with {label}",
+        )
+
+
+def test_f_allowed_tools_empty_list_is_rejected():
+    """An empty subset is not "no restriction"; it is an unsatisfiable request."""
+    for raw in (
+        {"type": "allowed_tools", "tools": []},
+        {"allowed_tools": {"mode": "auto", "tools": []}},
+        {"allowed_tools": {"mode": "required", "tools": []}},
+    ):
+        expect_400(lambda raw=raw: canonical(raw), needs=("tools",), where=f"empty tools in {raw!r}")
+
+
+def test_f_allowed_tools_duplicates_are_deduplicated_keeping_order():
+    """Pinned: duplicates collapse to one entry, in the client's order."""
+    state_ = canonical({"type": "allowed_tools", "tools": [FN_BETA, FN_ALPHA, FN_BETA]})
+
+    assert_canonical_state(state_, mode="allowed", allowed_names=("beta", "alpha"))
+
+
+def test_f_positive_control_a_usable_subset_is_accepted():
+    """Positive control for the hygiene axis: every usable entry stays allowed."""
+    state_ = canonical({"type": "allowed_tools", "mode": "required", "tools": [FN_ALPHA, FN_BETA]})
+
+    assert_canonical_state(
+        state_, mode="allowed", allowed_names=("alpha", "beta"), requires_call=True
+    )
+
+
+def test_f_overlapping_function_name_and_allowed_tools_is_rejected():
+    """
+    A single name and a subset are contradictory, even when the name is inside it.
+
+    ``allowed_tools`` is not a filter applied *after* a named choice; honouring the
+    name and dropping the subset (or the reverse) is the silent rewrite this axis
+    forbids. Both spellings and both orders are covered.
+    """
+    spec = {"mode": "auto", "tools": [FN_ALPHA, FN_BETA]}
+
+    expect_400(
+        lambda: canonical({"type": "function", "function": {"name": "alpha"}, "allowed_tools": spec}),
+        needs=("allowed_tools", "function"),
+        where="function.name beside a subset containing it",
+    )
+    expect_400(
+        lambda: canonical({"type": "allowed_tools", "allowed_tools": spec, "function": {"name": "alpha"}}),
+        needs=("allowed_tools", "name"),
+        where="type allowed_tools, nested subset and function.name",
+    )
+    expect_400(
+        lambda: canonical({"type": "allowed_tools", "name": "alpha", "mode": "auto", "tools": [FN_ALPHA]}),
+        needs=("allowed_tools", "name"),
+        where="flat subset beside a flat name",
+    )
+    expect_400(
+        lambda: canonical({"allowed_tools": spec, "name": "alpha"}),
+        needs=("allowed_tools", "name"),
+        where="typeless subset beside a flat name",
+    )
+
+
+def test_f_a_name_beside_a_simple_type_is_rejected():
+    """A name beside ``auto``/``none``/``required`` is the same conflict, on the flat spelling."""
+    for simple in SIMPLE_MODES:
+        expect_400(
+            lambda simple=simple: canonical({"type": simple, "name": "alpha"}),
+            needs=(simple, "name"),
+            where=f"flat name beside type {simple!r}",
+        )
+
+
+# ---------------------------------------------------------------------------
+# G) Tool emulation consumes the canonical state, not the raw declaration
+# ---------------------------------------------------------------------------
+
+
+def test_g_tool_emulation_names_only_from_a_canonical_state():
+    """
+    ``_extract_specific_tool_name`` may resolve a name from a canonical state only.
+
+    Reading ``function``/``name`` off the raw client dict there is a second,
+    weaker interpretation of the same request (and the one that dropped the flat
+    name); the emulation prompt must be driven by the canonical state.
+    """
+    tool_emulation = pytest.importorskip("academicai.tool_emulation")
+    extractor = getattr(tool_emulation, "_extract_specific_tool_name", None) or getattr(
+        tool_emulation, "extract_specific_tool_name", None
+    )
+    assert extractor is not None, (
+        "academicai.tool_emulation must expose _extract_specific_tool_name (or its successor) "
+        "so the emulation prompt can be driven from the canonical state"
+    )
+
+    named = canonical({"type": "function", "function": {"name": "alpha"}})
+    assert extractor(named) == "alpha", (
+        f"a canonical named state must resolve to 'alpha', got {extractor(named)!r}"
+    )
+
+    for label, choice in (
+        ("auto", canonical("auto")),
+        ("none", canonical("none")),
+        ("required", canonical("required")),
+        ("allowed", canonical({"type": "allowed_tools", "tools": [FN_ALPHA, FN_BETA]})),
+    ):
+        assert extractor(choice) is None, (
+            f"mode {label} is not a single named tool, but the extractor returned {extractor(choice)!r}"
+        )
+
+
+def test_g_tool_emulation_does_not_interpret_the_raw_declaration():
+    """
+    A raw client dict must not name a tool in the emulation layer.
+
+    If it does, the emulation reads a second interpretation of the request beside
+    the canonical one — the defect this axis pins.
+    """
+    tool_emulation = pytest.importorskip("academicai.tool_emulation")
+    extractor = getattr(tool_emulation, "_extract_specific_tool_name", None) or getattr(
+        tool_emulation, "extract_specific_tool_name", None
+    )
+    assert extractor is not None
+
+    for raw in (
+        {"type": "function", "function": {"name": "alpha"}},
+        {"name": "alpha"},
+        {"type": "function", "function": {"name": "alpha"}, "name": "beta"},
+        {"type": "required", "tools": [FN_ALPHA]},
+    ):
+        assert extractor(raw) is None, (
+            f"the emulation layer resolved a name from the raw declaration {raw!r} "
+            f"({extractor(raw)!r}); it must read the canonical state only"
+        )
+
+
+# ---------------------------------------------------------------------------
+# H) The canonical function is the only place reading the raw keys
+# ---------------------------------------------------------------------------
+
 ENFORCEMENT_MODULE = Path(tool_choice_enforcement.__file__)
+RAW_CHOICE_KEYS = frozenset({"type", "allowed_tools", "function", "name", "mode"})
 
 
 def first_parameter(node: ast.AST) -> str:
     """The name of a function's first parameter (``""`` when it has none)."""
     params = getattr(getattr(node, "args", None), "args", [])
     return params[0].arg if params else ""
+
+
+def raw_receivers_for(node: ast.AST) -> frozenset[str]:
+    """
+    Names under which a function can hold a *client tool choice*.
+
+    Deliberately not "every parameter": ``function``/``name``/``type`` are ordinary
+    keys of tool *definitions* and message records, so only a recognisably
+    choice-named parameter counts. Otherwise the guard flags unrelated request
+    shapes and stops naming real offenders.
+    """
+    parameter = first_parameter(node)
+    receivers = {"tool_choice", "raw", "choice", "spec", "decision"}
+    if parameter in receivers:
+        receivers.add(parameter)
+    return frozenset(receivers)
 
 
 def raw_key_reads(node: ast.AST, receivers: frozenset[str]) -> set[str]:
@@ -861,24 +1490,21 @@ def delegated_functions(functions: dict[str, ast.AST], entry: str) -> set[str]:
     return reached
 
 
-def test_e_app_and_responses_do_not_read_the_raw_choice_keys():
+def test_h_app_and_responses_do_not_read_the_raw_choice_keys():
     """
     ``app.py`` and ``responses.py`` consume only the canonical state.
 
     Reading a raw choice key there means a second, weaker interpretation exists
     next to the canonical one — the defect class this restructure removes.
     """
-    receivers = frozenset({"tool_choice", "raw", "choice", "spec", "decision"})
     offenders: list[str] = []
 
-    for relative in ("academicai/app.py", "academicai/responses.py"):
-        path = ENFORCEMENT_MODULE.parent.joinpath(Path(relative).name)
+    for relative in ("app.py", "responses.py"):
+        path = ENFORCEMENT_MODULE.parent.joinpath(relative)
         assert path.exists(), f"{relative} is missing; the route guard cannot inspect it"
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for name, node in tree_functions(tree).items():
-            receivers = frozenset(
-                {"tool_choice", "raw", "choice", "spec", "decision", first_parameter(node)}
-            ) - {""}
+            receivers = raw_receivers_for(node)
             reads = raw_key_reads(node, receivers)
             if reads:
                 offenders.append(f"{relative}:{name} reads {sorted(reads)}")
@@ -889,7 +1515,40 @@ def test_e_app_and_responses_do_not_read_the_raw_choice_keys():
     )
 
 
-def test_e_enforcement_module_has_a_single_raw_key_reader():
+def test_h_no_other_package_module_reads_the_raw_choice_keys():
+    """
+    Extended to EVERY module under ``academicai/``, not only the two routes.
+
+    The enforcement module owns the raw keys — its canonical function and the
+    helpers it delegates to. Every other module must consume the canonical state.
+    ``function`` / ``name`` are ordinary dictionary keys for tool *definitions*
+    and message records, so they are only counted on a receiver that is a client
+    *choice* (``tool_choice``/``raw``/``choice``/``spec``/``decision``); ``type``
+    is the shape of nearly every OpenAI object and is likewise only counted there.
+    That keeps the guard non-vacuous (it names real offenders) without flagging
+    unrelated request shapes.
+    """
+    offenders: list[str] = []
+    inspected: list[str] = []
+
+    for path in sorted(ENFORCEMENT_MODULE.parent.glob("*.py")):
+        if path.name == ENFORCEMENT_MODULE.name:
+            continue
+        inspected.append(path.name)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for name, node in tree_functions(tree).items():
+            reads = raw_key_reads(node, raw_receivers_for(node))
+            if reads:
+                offenders.append(f"{path.name}:{name} reads {sorted(reads)}")
+
+    assert inspected, "the package-wide guard found no modules to inspect"
+    assert not offenders, (
+        "a module outside academicai/tool_choice_enforcement.py still interprets the raw "
+        "tool_choice keys instead of consuming the canonical state: " + "; ".join(offenders)
+    )
+
+
+def test_h_enforcement_module_has_a_single_raw_key_reader():
     """
     Inside the enforcement module only the canonical function (and helpers it
     delegates to) may read ``type`` / ``allowed_tools`` / ``function`` / ``name``
