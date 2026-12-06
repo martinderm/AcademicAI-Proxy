@@ -90,17 +90,69 @@ Um das Prompt-Kontextfenster zu schonen, komprimiert `_compact_tool_def` OpenAI-
 - **Flache Objektkeys:** Bei `type: "object"` mit deklarierten `properties` erfolgt eine flache Key-Auflistung, z.B. `filter?: {query, tags}`.
 - **Optionalität:** Pflichtparameter ohne `?`, optionale Parameter mit `?`.
 
-### `tool_choice` Hard Enforcement & Prompt Constraints
-- **`tool_choice: "required"`:** Injiziert zwingende Instruktionen, dass ein Tool-Call verpflichtend ist (`MANDATORY TOOL CALL`) und verbietet reine Textantworten (`{"action": "respond"}`).
-- **Spezifisches Tool:** Bei Angabe eines Ziel-Tools (`{"type": "function", "function": {"name": "tool_x"}}` oder `"tool_x"`) wird die Modellantwort strikt auf diesen Tool-Namen festgelegt.
-- **`tool_choice: "none"`:** Schließt Tool-Aufrufe explizit aus.
+### `tool_choice`-Durchsetzung ([`academicai/tool_choice_enforcement.py`](../../academicai/tool_choice_enforcement.py))
+Die Toolwahl wird **vor** der Serialisierung geprüft — an genau einer Stelle, die Chat-Completions- **und** Responses-Route nutzen (beide laufen durch `_execute_completion_pipeline`). Vier Funktionen bilden den Vertrag:
+
+| Funktion | Ergebnis |
+| :--- | :--- |
+| `canonical_tool_choice(raw, *, parallel_tool_calls=None)` | **einziger Rohleser der tool_choice-Angabe im Enforcement-Modul**: genau ein kanonischer Zustand `mode` \| `single_name` \| `allowed_names` \| `parallel_ok` \| `requires_call`; jede unzulässige Kombination → `400` |
+| `normalize_tool_choice(raw, *, parallel_tool_calls=None)` | derselbe Zustand als `ToolChoiceDecision` (`none` \| `auto` \| `required` \| `named{name}` \| `allowed{names}` \| `invalid{reason}`) |
+| `plan_tools(tools, decision)` | anzubietende Tool-Definitionen + JSON-Mode-Flag |
+| `validate_result(decision, parsed_calls, raw_answer_text, *, parallel_tool_calls=None, tool_definitions=None)` | typisierte Ausnahme bei Verstoss |
+
+**Einziger Rohleser der tool_choice-Angabe im Enforcement-Modul.** `canonical_tool_choice` liest die gesamte Client-Angabe (`type`, `allowed_tools`, `function`, `name`, `mode`) gemeinsam und liefert genau einen Zustand mit den fünf Feldern `mode`, `single_name`, `allowed_names`, `parallel_ok`, `requires_call` — ohne Zweitschreibweise eines Feldes (`name` neben `single_name`, `allows_parallel` neben `parallel_ok`). Innerhalb des Enforcement-Moduls liest kein anderer Codepfad diese Rohschlüssel; `app.py` und `responses.py` reichen `body.get("tool_choice")` nur in den Normalisierer und konsumieren ausschließlich den normalisierten Zustand. `normalize_tool_choice` ist ein dünner Adapter auf denselben Zustand (bestehende Aufrufer und Suiten).
+
+**Grenze dieser Aussage:** `academicai/tool_emulation.py` liest `function` und `name` weiterhin selbst, um den System-Prompt mit den Tool-Signaturen zu bauen (`_extract_specific_tool_name`). Über HTTP ist das kein Umgehungspfad, weil `app.py` die bereits normalisierte Entscheidung übergibt; für direkte Aufrufer der Emulations-Helfer ist es aber ein zweiter Rohleser. Genau diese Lücke schließt T1d (striktes Eingangsschema mit genau einem tabellengesteuerten Leser); bis dahin gilt die Aussage oben ausschließlich für das Enforcement-Modul.
+
+**Dokumentierte Präzedenz** (erster Treffer gewinnt, in genau dieser Reihenfolge):
+
+1. `allowed_tools`-Schlüssel vorhanden → der `type` muss fehlen oder `allowed_tools` sein; sonst `400`, das beide nennt.
+2. sonst `type == "allowed_tools"` → flache Form (`mode`/`tools` auf oberster Ebene), Default `mode: auto`.
+3. sonst `type` in `auto`/`none`/`required` (`strip` + `lower`) → einfache Wahl; ein Tool-Name daneben ist ein Konflikt.
+4. sonst `type` fehlt oder `function` → benannte Wahl, Name erforderlich (fehlender/leerer Name → `400`).
+5. sonst hosted (`web_search`, `file_search`, …) → `400`, das den Typ als hosted nennt; sonst unbekannt → `400` `unknown tool_choice type`.
+
+`parallel_tool_calls` wird zuerst geprüft, weil es von der Wahl unabhängig ist; innerhalb einer Stufe gilt die Reihenfolge Typ → Name → Teilmenge. Jede Kombination aus `type` (String, Objekt, Case-Varianten, hosted, unbekannt, fehlend, Nicht-String), `allowed_tools` (fehlend, leer, eins, mehrere, überlappend), `function`-Name (fehlend, leer, gesetzt) und `parallel_tool_calls` (fehlend, `true`, `false`, Nicht-Bool) landet entweder in einem gültigen kanonischen Zustand oder in einem benannten `400` — keine Kombination wird still interpretiert.
+
+Durchgesetztes Verhalten je Wahl:
+
+| Wahl | Katalog im Prompt | JSON-Hülle | Erlaubte Modellantwort | Verstoss |
+| :--- | :--- | :--- | :--- | :--- |
+| `"none"` | keiner | aus | reiner Text; ein tool-förmiges Resultat bleibt Text (`finish_reason != "tool_calls"`) | — |
+| `"auto"` | alle | an | Text oder Aufruf eines **registrierten** Namens | Name nicht im Katalog → `400` |
+| `"required"` | alle | an | mindestens ein Aufruf | reine Textantwort → `400` |
+| benannt (`{"type":"function","function":{"name":X}}`, flach `{"name":X}` oder `X`) | **nur** Signatur von `X` | an | Aufruf von `X` | anderer Name oder Textantwort → `400`; `X` nicht im Katalog → `400` |
+| `allowed_tools` (`mode: auto\|required`, `tools: [...]`) | nur die gelisteten Signaturen | an | Aufruf aus der Teilmenge; `mode: required` verlangt einen Aufruf | Name außerhalb der Teilmenge oder Textantwort bei `required` → `400` |
+| nicht interpretierbar | — | — | — | `400` `unsupported_tool_choice` |
+
+`allowed_tools` wird in zwei Formen angenommen: verschachtelt (`{"type":"allowed_tools","allowed_tools":{"mode":...,"tools":[...]}}`) und **flach**, wie die Responses API es sendet (`{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"x"}]}`). Doppelte und leere Namen in `tools` kollabieren deterministisch auf die Menge der brauchbaren Namen; enthält die Liste keinen einzigen brauchbaren Namen, ist die Angabe nicht interpretierbar (`400` `unsupported_tool_choice`).
+
+Die einfachen Wahlen akzeptieren beide Schreibweisen: `"auto"` und `{"type":"auto"}` (analog `none` und `required`) sind derselbe Vertrag — die Objektform wird auf ihre Stringform abgebildet, mit identischem Katalog, JSON-Mode und Ergebnisprüfung. Nur `{"type":"function",…}` (bzw. ein typeloses Objekt) benennt einen Tool-Namen.
+
+Vier Regeln folgen aus der Präzedenz, damit keine Client-Angabe still umgebogen wird:
+- **Tool-Name neben `auto`/`none`/`required`** (`{"type":"required","function":{"name":X}}`) ist ein Widerspruch — die einfache Wahl meint jedes registrierte Tool, der Name genau eines — und ergibt `400` `unsupported_tool_choice`, statt den Namen fallen zu lassen.
+- **Objekt-`type` wird normalisiert** (`strip` + `lower`): `{"type":" AUTO "}` ist derselbe Vertrag wie `"AUTO"` und damit `"auto"`. Hingegen ist ein `type`, der kein String ist (`{"type": 42}`), **kein** „kein Typ", sondern fail-closed `400`.
+- **Der Schlüssel `allowed_tools` neben einem anderen Typ ist ein Widerspruch**, kein Vorrang (Stufe 1 vor Stufe 3/4/5): `{"type":"none","allowed_tools":{…}}` (Client verlangt *keine* Tools, der Proxy böte sonst eine Teilmenge an), `{"type":"required","allowed_tools":{…}}` (Aufrufpflicht ginge verloren), `{"type":"function","function":{"name":X},"allowed_tools":{…}}` (genannter Name ginge zugunsten der Liste verloren) und `{"type":"web_search","allowed_tools":{…}}` (umginge die fail-closed-Ablehnung der Hosted-Tools) ergeben alle `400` `unsupported_tool_choice` mit einer Meldung, die den Konflikt nennt („use type 'allowed_tools' to restrict the choice to a subset"). Gültig bleibt `{"type":"allowed_tools","allowed_tools":{…}}` und die typelose verschachtelte Form.
+- **Ein unbekannter `type`** (z. B. `{"type":"sometimes"}`) wird als `unknown tool_choice type` benannt (`400` `unsupported_tool_choice`) — nicht als Hosted-Tool etikettiert.
+
+Zusätzlich gilt für jede geprüfte Wahl:
+- **`parallel_tool_calls: false`** begrenzt auf höchstens einen Aufruf (mehr → `400`); `true` oder nicht gesetzt bleibt unbegrenzt. Die Regel steht einmal in `allows_parallel_calls` (`nur ein explizites False` begrenzt) und wird von `canonical_tool_choice` (Feld `parallel_ok`) wie von `validate_result` genutzt. Ein nicht-boolescher Wert ist nicht interpretierbar (`400` `unsupported_tool_choice`) und wird ausschließlich an der Prüfstelle validiert, nicht in der Request-Normalisierung der Responses-Route.
+- **Argumente** müssen ein JSON-Objekt sein. Eine Zeichenkette, Liste oder Zahl wird auf diesem Pfad **nicht** mehr stillschweigend zu `{}` koerziert, sondern mit `400` abgelehnt.
+- **Fehlender `arguments`-Schlüssel:** Deklariert das registrierte Schema des aufgerufenen Tools **Pflichtparameter** (`parameters.required` nicht leer), ist ein Aufruf ohne `arguments` ein `400` `tool_choice_violation` — `{}` wäre eine Erfindung der Pflichtargumente durch den Proxy, nicht deren Übernahme. Deklariert das Schema **keine** Pflichtparameter, bleibt `{}` der unschädliche Normalwert des Aufrufs. Ein explizit geliefertes `{}` wird nicht gegen Schema-**Werte** geprüft; diese Wertprüfung gehört nicht zu T1.
+- **Fehlerantwort** einheitlich: HTTP `400` mit dem Body `{"error": {"code": ..., "message": ...}}` — `code` ist `tool_choice_violation` bzw. `unsupported_tool_choice`, `message` nennt den Grund (z.B. `tool_choice named the tool 'alpha_lookup', but the model called 'beta_store'`). Es gibt kein `detail`-Feld.
+- **Kein Katalog:** `required`, eine benannte Wahl und `allowed_tools` ohne eine einzige passende Signatur sind `400`; `auto` ohne Tools bleibt ohne Katalog und ohne JSON-Hülle und verhält sich wie ein normaler Chat — es ist **kein** Textpfad (Textpfad ist allein `none`, inklusive dessen Historie-Bereinigung).
+- **Hosted tools** (`{"type": "web_search"}`, `{"type": "file_search"}` …) werden von der Tool-Emulation nicht abgebildet und deshalb **fail-closed** mit `400` `unsupported_tool_choice` abgewiesen, statt ignoriert zu werden.
+
+`tool_choice: "none"` entfernt außerdem die Tool-Aufruf-Records aus der Historie; die **Ergebnisse** früherer Aufrufe (`role: "tool"` samt `tool_call_id`) bleiben erhalten. Der System-Prompt-Hinweis (`inject_tools_into_messages`) formuliert weiterhin `MANDATORY`/`SPECIFIC TOOL`, ist aber nur die Vorstufe zur harten Prüfung — die Einhaltung wird am Ergebnis kontrolliert, nicht am Prompt angenommen.
+
+Ein Request **ohne** Tools und ohne Textpfad-Wahl (`tool_choice` unset/`auto`) durchläuft die Durchsetzung unverändert: kein Katalog, keine JSON-Hülle — und **keine** Human-Text-Umschreibung einer JSON-Antwort. Die Human-Formatierung `format_arbitrary_json_for_humans` greift auf dem Textpfad ausschließlich dann, wenn `tool_choice: "none"` gilt **und** der Request tatsächlich Tool-Definitionen mitgeschickt hat — Gate ist der **mitgeschickte Request-Katalog** (`bool(tools)`), nicht der geleerte Plan: unter `none` ist `plan.tools` immer leer, taugt also nicht als Bedingung. `tool_choice: "none"` **ohne** Tools verhält sich wie die Baseline: die JSON-Antwort geht Byte für Byte durch.
 
 ### JSON-Repair & Sanitization State
 LLM-Antworten durchlaufen vor dem Parsing `_repair_and_load_json`:
 - Entfernen von Trailing Commas vor `}` oder `]` (`,\s*([}\]])` $\to$ `\1`).
 - Entschärfung nicht-escapeter Steuerzeichen / Zeilenumbrüche via `strict=False`.
 - Reparatur fehlerhafter Backslash-Escapes (z.B. unvollständige Unicode-Sequenzen oder Windows-Pfade `C:\users\...`).
-- Graceful Fallback auf sichere Standardwerte (`arguments = {}`) ohne Exception-Abstürze.
+- **Argumente ohne Objektform** werden auf dem geprüften Request-Pfad nicht mehr koerziert: `validate_result` lehnt sie mit `400` ab (siehe `tool_choice`-Durchsetzung). Ein Aufruf **ohne** `arguments`-Schlüssel wird ebenfalls abgelehnt, sobald das registrierte Schema Pflichtparameter nennt; ohne Pflichtparameter bleibt er ein `{}`-Aufruf. `_normalize_tool_call_entry` behält seinen `{}`-Fallback nur für Aufrufe außerhalb dieses Pfads.
 
 Wird von [`academicai/tool_emulation.py`](../../academicai/tool_emulation.py) aus dem Modell-Freitext erzeugt:
 ```json

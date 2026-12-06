@@ -62,8 +62,8 @@ While reliable for everyday agent tasks, emulating function calling over a text-
 
 1. **Schema Compression Trade-offs:**  
    To prevent context window explosion when dozens of tools are registered, tool schemas are compressed into high-density TypeScript-style signatures (`_compact_tool_def`), featuring concise enum unions, typed arrays (`string[]`, `number[]`), defaults, and shallow objects (`{query, tags}`). Highly complex, deeply nested JSON schemas requiring deep object trees may still experience reduced parameter precision compared to native OpenAI function calling engines.
-2. **`tool_choice` Prompt Enforcement:**  
-   While the proxy enforces `tool_choice: "required"` and specific tool targets by strictly forbidding `{"action": "respond"}` in system prompts and reminders, enforcement happens at the prompt layer rather than the engine sampler level.
+2. **`tool_choice` Enforcement:**  
+   The proxy ships only the tool signatures the client actually asked for and then *checks the model's answer* against that choice before anything is serialized: `tool_choice: "none"` takes a pure text path (no catalogue, no JSON envelope), a named choice or `required` must be answered with a call, `allowed_tools` acts as a subset, and `parallel_tool_calls: false` allows at most one call. A violation is an explicit `400` (`tool_choice_violation` / `unsupported_tool_choice`) instead of a plausible-looking result. The same enforcement point serves `/v1/chat/completions` and `/v1/responses`. The prompt layer (strict `{"action": "respond"}` bans) still exists as a pre-stage, but the sampler itself is not grammar-constrained — that part of the trade-off remains.
 3. **Multi-Turn Role Flattening (`role: "tool"`):**  
    The underlying backend only accepts `user` and `assistant` roles. Tool results are flattened into user turns with standardized `<tool_result id="..." name="...">` XML tags. In deep multi-step loops (5+ sequential tool executions), this conversational history can sometimes cause attention drift, which the post-tool guard mitigates.
 4. **Probabilistic vs. Deterministic Parsing & JSON Repair:**  

@@ -148,6 +148,10 @@ def normalize_responses_request(
                 # Nicht emulierter Builtin-Typ
                 pass
 
+    # Toolwahl: ``tool_choice`` und ``parallel_tool_calls`` bleiben unveraendert
+    # (roh) und werden erst in der gemeinsamen Pruefstelle
+    # (academicai/tool_choice_enforcement.py) normalisiert und durchgesetzt —
+    # dort, und nur dort, liegt auch die Validierung von ``parallel_tool_calls``.
     tool_choice = body.get("tool_choice")
 
     # 4. Optionale Parameter & Mapping
