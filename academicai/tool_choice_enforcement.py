@@ -94,6 +94,7 @@ App serialisiert (Body: ``{"error": {"code": ..., "message": ...}}``).
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+import json
 from typing import Any, Optional
 
 from academicai.errors import BadRequestError
@@ -110,6 +111,13 @@ MODE_ALLOWED = "allowed"
 MODE_INVALID = "invalid"
 
 _ALLOWED_MODES = (MODE_AUTO, MODE_REQUIRED)
+#: Harte Schranken der Deklarations-Traversierung. Die Tabelle verschachtelt heute
+#: höchstens vier Ebenen; die Grenzen sind bewusst großzügig, damit eine legitime
+#: Tabellenerweiterung nicht bricht, aber jede Eingabe endlich bleibt. Eine
+#: Überschreitung ist ein ``400`` mit Pfad und Grund -- nie ein ``RecursionError``
+#: und nie stilles Abschneiden (Review MAJOR-1).
+_MAX_DECLARATION_DEPTH = 16
+_MAX_DECLARATION_NODES = 512
 # Bekannte Hosted-/Provider-Tools: von der Emulation nicht abgebildet, aber ein
 # benannter Widerspruch zur Client-Angabe -- daher eine eigene, klare Meldung.
 _HOSTED_TOOL_TYPES = frozenset(
@@ -325,7 +333,7 @@ TOOL_CHOICE_FORMS: tuple[ToolChoiceForm, ...] = (
             "allowed_tools.tools": _ENTRY_NAME_REQUIRED,
             "allowed_tools.tools.function": _FUNCTION_SCOPE_REQUIRED,
         },
-        enum={"allowed_tools.mode": _ALLOWED_MODES},
+        enum={"allowed_tools.mode": _ALLOWED_MODES, "allowed_tools.tools.type": ("function",)},
         subset="allowed_tools",
         matches={
             "raw": ("object",),
@@ -367,7 +375,7 @@ TOOL_CHOICE_FORMS: tuple[ToolChoiceForm, ...] = (
             "tools": _ENTRY_NAME_REQUIRED,
             "tools.function": _FUNCTION_SCOPE_REQUIRED,
         },
-        enum={"mode": _ALLOWED_MODES},
+        enum={"mode": _ALLOWED_MODES, "tools.type": ("function",)},
         subset="",
         matches={
             "raw": ("object",),
@@ -501,6 +509,7 @@ _TYPE_LABELS: dict[Any, str] = {
     Mapping: "a JSON object (mapping)",
     list: "a JSON array (list)",
     str: "a string",
+    bool: "a boolean (true/false)",
 }
 
 
@@ -543,7 +552,7 @@ def _selector_value(shape: Mapping[str, str], path: str) -> str:
 
 def _declaration_shape(raw: Any) -> dict[str, str]:
     """
-    Die **gemeinsam** gelesene Form der Rohangabe -- der einzige Rohzugriff.
+    Die **gemeinsam** gelesene Form der Rohangabe -- der interpretierende Rohzugriff.
 
     Hier werden alle sechs Rohschlüssel des Vokabulars in einem Zug gelesen und in
     eine flache Pfadkarte übersetzt (``type`` -> Art/Wert, ``allowed_tools``, …),
@@ -636,6 +645,17 @@ def _unmatched_error(raw: Any, shape: Mapping[str, str]) -> ToolChoiceError:
             f"{type(raw['allowed_tools']).__name__}"
         )
 
+    # Werttypen des Vokabulars **vor** dem Typ-Zweig prüfen: `{"type":"function",
+    # "function":"alpha"}` ist kein unbekannter Typ, sondern ein falscher Wert an
+    # `function`. Der Client sucht sonst nach einem Fehler, den er nicht gemacht hat
+    # (Review MINOR-3).
+    for key, expected in _VOCABULARY_TYPES.items():
+        if key in raw and not isinstance(raw[key], expected):
+            return unsupported_tool_choice(
+                f"tool_choice path {key!r} must be {_TYPE_LABELS.get(expected, str(expected))}; "
+                f"expected the declared value, got {type(raw[key]).__name__}"
+            )
+
     if declared_type is not _MISSING:
         if not normalized:
             return unsupported_tool_choice(
@@ -659,13 +679,6 @@ def _unmatched_error(raw: Any, shape: Mapping[str, str]) -> ToolChoiceError:
             "chosen. Use type 'allowed_tools' to restrict the choice to a subset, or drop the "
             "key entirely"
         )
-
-    for key, expected in _VOCABULARY_TYPES.items():
-        if key in raw and not isinstance(raw[key], expected):
-            return unsupported_tool_choice(
-                f"tool_choice path {key!r} must be {_TYPE_LABELS.get(expected, str(expected))}; "
-                f"expected the declared value, got {type(raw[key]).__name__}"
-            )
 
     foreign = sorted(str(key) for key in raw if key not in _RAW_KEY_VOCABULARY)
     if foreign:
@@ -763,24 +776,79 @@ def _require_type(value: Any, expected: Any, full_path: str, label: str) -> None
     )
 
 
-def _declared_paths(node: Any) -> set[str]:
+class _TraversalBudget:
     """
-    Alle Pfade, die ein (Teil-)Objekt tatsächlich *deklariert* -- relativ zu ihm.
+    Die harte Schranke über eine Deklarations-Traversierung.
+
+    Zählt besuchte Knoten und die erreichte Tiefe. Beides ist endlich, also kann
+    keine Eingabe -- egal wie tief sie verschachtelt ist -- unbegrenzt Arbeit
+    auslösen oder den Stack sprengen. Der erste Verstoß nennt Pfad und Grenze.
+    """
+
+    __slots__ = ("_nodes", "_depth", "max_nodes", "max_depth")
+
+    def __init__(
+        self,
+        *,
+        max_nodes: int = _MAX_DECLARATION_NODES,
+        max_depth: int = _MAX_DECLARATION_DEPTH,
+    ) -> None:
+        self._nodes = 0
+        self._depth = 0
+        self.max_nodes = max_nodes
+        self.max_depth = max_depth
+
+    def visit(self, display: str) -> None:
+        """Einen Knoten betreten; wirft ``400``, wenn eine Grenze erreicht ist."""
+        self._nodes += 1
+        if self._nodes > self.max_nodes:
+            raise unsupported_tool_choice(
+                f"tool_choice declaration at {display!r} exceeds the traversal budget of "
+                f"{self.max_nodes} nodes; the declaration is too large to be interpreted "
+                "exactly, so it is rejected instead of being truncated"
+            )
+        if self._depth > self.max_depth:
+            raise unsupported_tool_choice(
+                f"tool_choice declaration at {display!r} nests deeper than the maximum of "
+                f"{self.max_depth} levels; the declaration is rejected instead of being "
+                "truncated or interpreted partially"
+            )
+
+    def descend(self) -> None:
+        """Eine Ebene tiefer gehen."""
+        self._depth += 1
+
+    def ascend(self) -> None:
+        """Eine Ebene zurückgehen."""
+        self._depth -= 1
+
+
+def _declared_paths(node: Mapping[str, Any]) -> set[str]:
+    """
+    Die Pfade, die *diese* Ebene deklariert -- höchstens eine Ebene tief.
+
+    Die Pflichtgruppen der Tabelle (:data:`TOOL_CHOICE_FORMS`, ``required``) sind
+    nie tiefer als ``name``, ``function.name`` oder ``tools``. Deshalb liest diese
+    Funktion ausschließlich die direkten Schlüssel und, für die zweite
+    Namensschreibweise, genau ein Feld in ``function``.
+
+    Sie betritt **keinen** fremden Teilbaum. Das ist der Kern des Fixes: die
+    frühere Fassung lief rekursiv durch das gesamte Objekt — inklusive des nur
+    geduldeten ``parameters`` — und baute die Pfadmenge an jedem Scope neu. Die
+    Kosten wuchsen quadratisch mit der Tiefe, was einen Sub-MB-Body zu knapp einer
+    Minute Arbeit machte (Review MAJOR-1).
 
     Ein ``function``- oder ``name``-Schlüssel ohne brauchbaren Namen zählt nicht:
     ein leerer Name ist keine Angabe, also erfüllt er auch keine Pflichtangabe.
     """
     found: set[str] = set()
-    if isinstance(node, Mapping):
-        for key, value in node.items():
-            name = str(key)
-            if name in ("function", "name") and not _declares_name(node, name):
-                continue
-            found.add(name)
-            found |= {f"{name}.{sub}" for sub in _declared_paths(value)}
-    elif isinstance(node, list):
-        for entry in node:
-            found |= _declared_paths(entry)
+    for key, value in node.items():
+        name = str(key)
+        if name in ("function", "name") and not _declares_name(node, name):
+            continue
+        found.add(name)
+        if name == "function" and isinstance(value, Mapping) and _declares_name(value, "name"):
+            found.add("function.name")
     return found
 
 
@@ -819,8 +887,18 @@ def _require_enum(
             continue
         if _normalized_text(value) in accepted:
             continue
+        path = _join_scope(display, str(key))
+        # Ein hosted Tool-Eintrag ist kein Tippfehler: er nennt eine Tool-Art, die
+        # diese Emulation nicht abbildet. Das ist ein eigener Grund, damit der
+        # Client nicht nach einem Schreibfehler sucht, den er nicht gemacht hat.
+        if str(key) == "type" and _normalized_text(value) in _HOSTED_TOOL_TYPES:
+            raise unsupported_tool_choice(
+                f"tool_choice path {path!r} names the hosted tool type "
+                f"{_normalized_text(value)!r}, which this proxy does not emulate; only function "
+                "tools are supported, so the subset is rejected instead of being widened"
+            )
         raise unsupported_tool_choice(
-            f"tool_choice path {_join_scope(display, str(key))!r} is {value!r}; expected one of "
+            f"tool_choice path {path!r} is {value!r}; expected one of "
             f"{list(accepted)}"
         )
 
@@ -831,6 +909,7 @@ def _walk_declaration(
     *,
     scope: str,
     display: str,
+    budget: "_TraversalBudget",
 ) -> None:
     """
     Prüft **rekursiv** Schlüssel, Typen, Pflichtangaben und Aufzählungen einer Ebene.
@@ -846,7 +925,15 @@ def _walk_declaration(
     zuletzt die Pflichtangaben. Diese Reihenfolge ist Vertrag: eine Angabe, die zwei
     Formen zugleich verlangt, nennt genau diesen Konflikt -- nicht einen übrig
     gebliebenen Schlüssel, den erst die Eigentumsprüfung gefunden hätte.
+
+    Die Rekursion selbst ist **strukturell begrenzt**: sie folgt nur den Pfaden,
+    für die die Zeile in ``nested`` einen Schlüsselsatz deklariert (höchstens vier
+    Ebenen tief), und sie betritt ``parameters`` nie. Das ``budget`` ist die
+    zusätzliche harte Schranke für den Fall, dass die Tabelle selbst einmal tiefer
+    oder breiter wird: es begrenzt Knoten und Tiefe, damit kein Eingang je einen
+    ``RecursionError`` oder unbegrenzte Arbeit auslösen kann.
     """
+    budget.visit(display or "tool_choice")
     owned = _keys_at(form, scope)
     # ``allowed_tools`` ist Stufe 1 der dokumentierten Präzedenz: es schlägt jeden
     # Namenskonflikt, also nennt es zuerst seinen Pfad.
@@ -870,13 +957,27 @@ def _walk_declaration(
         full_path = _join_scope(display, str(key))
         if key in ("function", "name") and not _declares_name(node, str(key)):
             # Ein leerer Name deklariert nichts: in einer Form ohne Namenspflicht
-            # ist er damit weder fremd noch ein Widerspruch.
+            # ist er damit weder fremd noch ein Widerspruch. Die Duldung ist aber
+            # **eng**: sie gilt nur für die degenerierte Form ``{"name": ""}``.
+            # Jeder weitere Schlüssel darin wäre eine Angabe, die diese Form nicht
+            # interpretiert -- und stilles Ignorieren ist genau der Defekt, den T1d
+            # beseitigt (Review MINOR-4).
             if form.mode == MODE_NAMED and key == "function":
                 raise unsupported_tool_choice(
                     f"tool_choice path {full_path!r} declares no tool name (the value is an "
                     f"empty name); expected 'function.name' or 'name' with a name such as "
                     "'alpha'. An empty declaration is not a named choice"
                 )
+            if key == "function" and isinstance(value, Mapping):
+                extra = sorted(str(sub) for sub in value if sub != "name")
+                if extra:
+                    raise unsupported_tool_choice(
+                        f"tool_choice path {_join_scope(full_path, extra[0])!r} declares the key "
+                        f"{extra[0]!r} inside a 'function' object that names no tool; the form "
+                        f"'{form.form_id}' interprets no 'function' body at all. An empty name "
+                        "declares nothing, so any further key there is rejected instead of being "
+                        "ignored"
+                    )
             continue
         if key not in owned:
             raise _stray_key_error(
@@ -908,9 +1009,19 @@ def _walk_declaration(
                         f"{_TYPE_LABELS[Mapping]}; expected one tool declaration, got "
                         f"{type(entry).__name__}"
                     )
-                _walk_declaration(form, entry, scope=child_scope, display=entry_path)
+                budget.descend()
+                try:
+                    _walk_declaration(
+                        form, entry, scope=child_scope, display=entry_path, budget=budget
+                    )
+                finally:
+                    budget.ascend()
         elif isinstance(value, Mapping):
-            _walk_declaration(form, value, scope=child_scope, display=full_path)
+            budget.descend()
+            try:
+                _walk_declaration(form, value, scope=child_scope, display=full_path, budget=budget)
+            finally:
+                budget.ascend()
 
     _require_groups(form, node, scope=scope, display=display)
     _require_enum(form, node, scope=scope, display=display)
@@ -1087,7 +1198,7 @@ def translate_tool_choice(
 
     form, _shape = _select_form(raw)
     if isinstance(raw, Mapping):
-        _walk_declaration(form, raw, scope="", display="")
+        _walk_declaration(form, raw, scope="", display="", budget=_TraversalBudget())
     return _translated_state(form, raw, parallel_ok=parallel_ok)
 
 
@@ -1222,6 +1333,66 @@ def canonical_tool_choice(
     return validate_canonical(
         translate_tool_choice(raw, parallel_tool_calls=parallel_tool_calls)
     )
+
+
+def limit_tool_choice_subset(
+    body: Any,
+    *,
+    max_entries: int,
+    max_schema_chars: int,
+) -> None:
+    """
+    Begrenzt die Einträge einer ``tool_choice``-Teilmenge, *bevor* sie ausgewertet wird.
+
+    ``validate_chat_request_body`` begrenzt nur ``tools``; die Einträge unter
+    ``tool_choice.allowed_tools.tools`` (bzw. flach ``tool_choice.tools``) waren
+    dadurch unbegrenzt. Ein Body unter dem 2-MB-Limit mit vielen, tief
+    verschachtelten Einträgen kostete die Auswertung knapp eine Minute (Review
+    MAJOR-1). Diese Funktion schließt die Lücke an derselben Grenze wie ``tools``.
+
+    Sie lebt hier, weil die Struktur der Angabe hierher gehört: der Request-Guard
+    liest die Rohschlüssel nicht selbst, er wendet nur die HTTP-Grenzen an.
+
+    Raises:
+        ToolChoiceError: 400, wenn die Eintragszahl oder ein Eintrag zu groß ist.
+    """
+    if not isinstance(body, Mapping):
+        return
+    choice = body.get("tool_choice")
+    if not isinstance(choice, Mapping):
+        return
+
+    entries: Optional[list[Any]] = None
+    path = ""
+    allowed = choice.get("allowed_tools")
+    if isinstance(allowed, Mapping) and isinstance(allowed.get("tools"), list):
+        entries = allowed["tools"]
+        path = "tool_choice.allowed_tools.tools"
+    elif isinstance(choice.get("tools"), list):
+        entries = choice["tools"]
+        path = "tool_choice.tools"
+    if entries is None:
+        return
+
+    if len(entries) > max_entries:
+        raise unsupported_tool_choice(
+            f"{path} declares {len(entries)} entries, which exceeds the limit of "
+            f"{max_entries}; the subset is rejected instead of being truncated"
+        )
+
+    for index, entry in enumerate(entries):
+        entry_path = f"{path}[{index}]"
+        if not isinstance(entry, Mapping):
+            raise unsupported_tool_choice(
+                f"{entry_path} must be {_TYPE_LABELS[Mapping]}; expected one tool "
+                f"declaration, got {type(entry).__name__}"
+            )
+        size = len(json.dumps(entry, ensure_ascii=False, default=str))
+        if size > max_schema_chars:
+            raise unsupported_tool_choice(
+                f"{entry_path} is {size} characters, which exceeds the limit of "
+                f"{max_schema_chars}; the subset is rejected instead of being truncated"
+            )
 
 
 def normalize_tool_choice(

@@ -165,8 +165,61 @@ def validate_chat_request_body(
                 detail=f"tools[{idx}] exceeds limit ({limit_tool_schema} chars)",
             )
 
+    # Die Tool-Einträge einer `tool_choice`-Teilmenge gehören hierher, nicht in
+    # die Auswertung: dieselbe Grenze wie `tools`, bevor irgendeine Traversierung
+    # startet (Review MAJOR-1).
+    validate_tool_choice_declaration(
+        body,
+        max_entries=max_tools,
+        max_schema_chars=max_tool_schema_chars,
+    )
+
 
 _validate_chat_request_body = validate_chat_request_body
+
+
+def validate_tool_choice_declaration(
+    body: Any,
+    max_entries: Optional[int] = None,
+    max_schema_chars: Optional[int] = None,
+) -> None:
+    """
+    Begrenzt die Tool-Einträge einer ``tool_choice``-Teilmenge, *bevor* sie
+    ausgewertet wird.
+
+    ``validate_chat_request_body`` begrenzt nur ``tools``. Die Einträge unter
+    ``tool_choice.allowed_tools.tools`` (bzw. flach ``tool_choice.tools``) waren
+    dadurch unbegrenzt: ein Body unter dem 2-MB-Limit mit vielen, tief
+    verschachtelten Einträgen kostete die Auswertung knapp eine Minute (Review
+    MAJOR-1). Diese Prüfung schließt die Lücke an derselben Grenze wie ``tools``
+    und mit derselben Größenprüfung pro Eintrag.
+
+    Die Struktur der Angabe liest :func:`academicai.tool_choice_enforcement.limit_tool_choice_subset`
+    -- der Request-Guard liest die Rohschlüssel nicht selbst, er wendet nur die
+    HTTP-Grenzen an.
+
+    Raises:
+        HTTPException(413): Wenn die Eintragszahl oder ein Eintrag zu groß ist.
+        HTTPException(422): Wenn ein Eintrag kein Objekt ist.
+    """
+    from academicai.errors import BadRequestError
+    from academicai.tool_choice_enforcement import limit_tool_choice_subset
+
+    try:
+        limit_tool_choice_subset(
+            body,
+            max_entries=int(_get_limit("MAX_TOOLS", max_entries)),
+            max_schema_chars=int(
+                _get_limit("MAX_TOOL_SCHEMA_CHARS", max_schema_chars)
+            ),
+        )
+    except BadRequestError as exc:
+        message = str(exc)
+        # Ein nicht-objektförmiger Eintrag ist ein Schemafehler (422); eine
+        # überschrittene Grenze ist ein Größenfehler (413) -- wie bei `tools`.
+        status = 422 if "must be a JSON object" in message else 413
+        log.warning(f"Validation rejected ({status}): tool_choice subset rejected")
+        raise HTTPException(status_code=status, detail=message) from exc
 
 
 def validate_responses_request_body(
@@ -263,6 +316,13 @@ def validate_responses_request_body(
             if schema_size > limit_tool_schema:
                 log.warning(f"Validation rejected (413): tools[{idx}] schema exceeds limit ({limit_tool_schema})")
                 raise HTTPException(status_code=413, detail=f"tools[{idx}] exceeds limit ({limit_tool_schema} chars)")
+
+    # Dieselbe Grenze für die `tool_choice`-Teilmenge wie im Chat-Pfad.
+    validate_tool_choice_declaration(
+        body,
+        max_entries=max_tools,
+        max_schema_chars=max_tool_schema_chars,
+    )
 
 
 _validate_responses_request_body = validate_responses_request_body
@@ -377,6 +437,7 @@ __all__ = [
     "_validate_chat_request_body",
     "validate_responses_request_body",
     "_validate_responses_request_body",
+    "validate_tool_choice_declaration",
     "rate_limit_bucket",
     "_rate_limit_bucket",
     "prune_rate_limit_buckets",

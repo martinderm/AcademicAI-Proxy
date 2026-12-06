@@ -1659,3 +1659,285 @@ def test_i_no_row_is_declared_twice():
     )
 
     assert not duplicates, f"{TABLE_NAME} declares the rows {duplicates} more than once"
+
+
+# ---------------------------------------------------------------------------
+# Fix round after review PR #13: the availability hole and its regressions
+# ---------------------------------------------------------------------------
+#
+# Review MAJOR-1 measured the original `_declared_paths` at 15.9 s for a 248 KB
+# body and 48.4 s for a 993 KB one, in a single request, synchronously inside the
+# async pipeline. It recursed over the whole declaration including the merely
+# tolerated `parameters` and rebuilt the path set at every scope, so cost grew
+# quadratically with depth. These tests pin the three things that must stay true:
+#
+#   1. the work is bounded by construction (no traversal into `parameters`),
+#   2. a hostile body is refused *before* it is interpreted,
+#   3. no input can turn into a RecursionError.
+
+
+def _translate_uncopied(raw: Any) -> Any:
+    """
+    ``translate`` without the defensive deep copy.
+
+    The helper copies its input so the table cannot mutate a caller's fixture.
+    That copy is itself recursive, so at the depth these regression tests probe it
+    fails first -- and would hide the behaviour under test behind a RecursionError
+    from ``copy``. The property under test is the *translator's* bound, so it is
+    called directly.
+    """
+    return MODULE.translate_tool_choice(raw)
+
+
+def _deep_parameters(depth: int) -> dict:
+    """A JSON-schema-shaped object nested ``depth`` levels deep."""
+    node: dict = {"type": "object", "properties": {}}
+    for _ in range(depth):
+        node = {"type": "object", "properties": {"p": node}}
+    return node
+
+
+def _subset_body(entries: int, depth: int) -> dict:
+    """A ``tool_choice.allowed_tools`` declaration with *entries* deep tool entries."""
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": f"tool_{index}"},
+            "parameters": _deep_parameters(depth),
+        }
+        for index in range(entries)
+    ]
+    return {"allowed_tools": {"mode": "auto", "tools": tools}}
+
+
+@pytest.mark.parametrize("entries", [20, 40])
+def test_j_deeply_nested_parameters_are_interpreted_in_constant_time(entries):
+    """
+    The review's own bodies must be fast, not merely correct.
+
+    Before the fix: 20 entries -> 15.9 s, 40 -> 35.0 s, measured. A generous
+    ceiling is used on purpose: this is a regression guard against quadratic
+    blow-up, not a benchmark. A machine 20x slower than the one that measured the
+    defect still passes; the defect itself would not.
+    """
+    import time
+
+    probe = _subset_body(entries, depth=300)
+    started = time.perf_counter()
+    translated = _translate_uncopied(probe)
+    elapsed = time.perf_counter() - started
+
+    assert translated.mode == "allowed"
+    assert len(translated.allowed_names) == entries
+    assert elapsed < 1.0, (
+        f"translating {entries} entries with 300-deep parameters took {elapsed:.3f}s; the "
+        "review measured 15.9s/35.0s for exactly these bodies before the fix. The declared "
+        "paths are being traversed recursively again"
+    )
+
+
+def test_j_extreme_depth_in_parameters_is_accepted_and_fast():
+    """
+    Depth 2000 inside `parameters` is accepted, not rejected -- and instantly.
+
+    This is stronger than a depth rejection, and it is the honest contract: the
+    translator never enters `parameters`, so a deeply nested schema is simply not
+    its business (the upstream validates it). The earlier defect was that it *did*
+    walk it, recursively, at every scope. The assertion is that the work does not
+    scale with that depth at all.
+    """
+    import time
+
+    probe = _subset_body(1, depth=2000)
+    started = time.perf_counter()
+    translated = _translate_uncopied(probe)
+    elapsed = time.perf_counter() - started
+
+    assert translated.mode == "allowed"
+    assert translated.allowed_names == ("tool_0",)
+    assert elapsed < 1.0, (
+        f"a 2000-deep parameters object took {elapsed:.3f}s; it must not be traversed at all"
+    )
+
+
+def test_j_the_traversal_budget_refuses_to_go_deeper():
+    """
+    The depth budget itself, exercised at its own seam.
+
+    No client input can reach it today: the schema nests at most four levels in a
+    traversed position, and `parameters` is never entered. The budget is a
+    backstop for a future table row, so it is pinned directly rather than through
+    a body that could not exist. What matters is that exceeding it is a named 400,
+    never a RecursionError.
+    """
+    budget = MODULE._TraversalBudget(max_depth=2)
+    budget.visit("tool_choice")
+    budget.descend()
+    budget.visit("tool_choice.allowed_tools")
+    budget.descend()
+    budget.visit("tool_choice.allowed_tools.tools")
+    budget.descend()
+    with pytest.raises(AcademicAIError) as raised:
+        budget.visit("tool_choice.allowed_tools.tools[0]")
+    message = str(raised.value)
+    assert "deeper than" in message, message
+    assert "tools[0]" in message, f"the deepest path is missing: {message}"
+
+
+def test_j_the_node_budget_is_enforced_with_a_path():
+    """A wide declaration past the node budget names the offending path."""
+    limit = MODULE._MAX_DECLARATION_NODES
+    probe = {
+        "allowed_tools": {
+            "mode": "auto",
+            "tools": [
+                {"type": "function", "function": {"name": f"t{index}"}}
+                for index in range(limit + 1)
+            ],
+        }
+    }
+    with pytest.raises(AcademicAIError) as raised:
+        translate(probe)
+    message = str(raised.value)
+    assert "exceeds the traversal budget" in message, message
+    assert "tool_choice" in message or "allowed_tools" in message, (
+        f"the budget rejection does not name a path: {message}"
+    )
+
+
+@pytest.mark.parametrize("entries", [65, 80])
+def test_j_the_request_guard_rejects_an_oversized_subset_before_interpretation(entries):
+    """
+    The subset entries get the same ceiling as `tools`, and it fires first.
+
+    Review MAJOR-1: `validate_chat_request_body` bounded only `tools`, so 80
+    entries under a 2 MB body limit cost 48 s. The guard must now answer 413
+    without the declaration ever being interpreted.
+    """
+    from fastapi import HTTPException
+
+    from academicai.request_guards import validate_chat_request_body
+
+    body = {
+        "model": "gpt-5-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [],
+        "tool_choice": _subset_body(entries, depth=2),
+    }
+    with pytest.raises(HTTPException) as raised:
+        validate_chat_request_body(body)
+    assert raised.value.status_code == 413, (
+        f"an {entries}-entry subset was not refused with 413: {raised.value.status_code}"
+    )
+    detail = str(raised.value.detail)
+    assert "allowed_tools.tools" in detail, (
+        f"the rejection does not name the offending path: {detail}"
+    )
+    assert str(entries) in detail, f"the rejection does not name the count: {detail}"
+
+
+def test_j_the_request_guard_still_accepts_a_legal_subset():
+    """Non-vacuity: the new guard must not reject a normal subset."""
+    from academicai.request_guards import validate_chat_request_body
+
+    body = {
+        "model": "gpt-5-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [],
+        "tool_choice": _subset_body(3, depth=2),
+    }
+    validate_chat_request_body(body)  # must not raise
+
+
+def test_j_a_hosted_type_in_a_tool_entry_is_a_named_400():
+    """
+    Review MINOR-2: an entry `type` was never enum-checked, so a hosted tool
+    slipped through the subset while the docs claimed it was rejected.
+    """
+    cases = [
+        {"allowed_tools": {"tools": [{"type": "web_search", "name": "alpha"}]}},
+        {"type": "allowed_tools", "tools": [{"type": "file_search", "function": {"name": "alpha"}}]},
+    ]
+    for probe in cases:
+        with pytest.raises(AcademicAIError) as raised:
+            translate(probe)
+        message = str(raised.value)
+        assert "hosted" in message, (
+            f"a hosted entry type was not named as hosted: {message}"
+        )
+
+
+@pytest.mark.parametrize("entry_type", ["custom", "AUTO", "allowed_tools", ""])
+def test_j_an_unknown_entry_type_is_rejected_with_path_and_enum(entry_type):
+    """Every entry type other than `function` is rejected, naming path and allowed value."""
+    probe = {"allowed_tools": {"tools": [{"type": entry_type, "name": "alpha"}]}}
+    with pytest.raises(AcademicAIError) as raised:
+        translate(probe)
+    message = str(raised.value)
+    assert "tools[0].type" in message or "'type'" in message, (
+        f"the rejection does not name the entry path: {message}"
+    )
+
+
+def test_j_an_entry_without_a_type_stays_legal():
+    """Non-vacuity: the enum applies only when `type` is present."""
+    translated = translate({"allowed_tools": {"tools": [{"name": "alpha"}]}})
+    assert translated.allowed_names == ("alpha",)
+
+
+def test_j_a_non_object_function_under_a_known_type_names_the_path():
+    """
+    Review MINOR-3: `{"type":"function","function":"alpha"}` used to report
+    "unknown tool_choice type 'function'" -- a wrong reason, no path.
+    """
+    for bad in ("alpha", None, 5):
+        with pytest.raises(AcademicAIError) as raised:
+            translate({"type": "function", "function": bad})
+        message = str(raised.value)
+        assert "unknown tool_choice type" not in message, (
+            f"the wrong reason is back for function={bad!r}: {message}"
+        )
+        assert "function" in message, f"the path 'function' is missing: {message}"
+        assert "JSON object" in message, (
+            f"the expected type is missing for function={bad!r}: {message}"
+        )
+
+
+def test_j_a_non_bool_strict_reads_as_a_boolean_not_a_class_repr():
+    """Review MINOR-3: `_TYPE_LABELS` lacked bool, so the message leaked `<class 'bool'>`."""
+    with pytest.raises(AcademicAIError) as raised:
+        translate(
+            {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [{"type": "function", "function": {"name": "alpha"}, "strict": "yes"}],
+            }
+        )
+    message = str(raised.value)
+    assert "<class" not in message, f"a raw class repr leaked into the message: {message}"
+    assert "boolean" in message, f"bool has no human label: {message}"
+
+
+def test_j_a_tolerated_empty_name_cannot_smuggle_further_keys():
+    """
+    Review MINOR-4: the tolerated `{"name": ""}` object was skipped entirely, so
+    any extra key inside it was silently ignored.
+    """
+    cases = [
+        {"type": "auto", "function": {"name": "", "junk": [1]}},
+        {"type": "auto", "function": {"name": " ", "description": 5}},
+        {"type": "required", "function": {"name": "", "Name": "x"}},
+    ]
+    for probe in cases:
+        with pytest.raises(AcademicAIError) as raised:
+            translate(probe)
+        message = str(raised.value)
+        assert "function" in message, (
+            f"the extra key inside the tolerated function object was accepted: {probe!r}"
+        )
+
+
+def test_j_the_degenerate_empty_name_alone_stays_tolerated():
+    """Non-vacuity for MINOR-4: `{"type":"auto","function":{"name":""}}` stays legal."""
+    translated = translate({"type": "auto", "function": {"name": ""}})
+    assert translated.mode == "auto"
