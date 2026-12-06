@@ -66,16 +66,20 @@ Jeder Chat-Completion-Request durchläuft eine 8-Stufen-Pipeline in [`academicai
     └─ apply_post_tool_guard (Fehler-Schutz nach Tool-Result in academicai/tool_emulation.py)
        │
        ▼
- 4. Tool-Injektion (inject_tools_into_messages in academicai/tool_emulation.py)
-    └─ Wandelt JSON-Tools in System-Prompt-Instruktionen um
+ 4. Toolwahl-Durchsetzung & Tool-Injektion (academicai/tool_choice_enforcement.py & tool_emulation.py)
+    ├─ canonical_tool_choice + normalize_tool_choice + plan_tools
+    │  (none | auto | required | named | allowed; invalid bzw. 400 bei Konflikt)
+    ├─ inject_tools_into_messages: nur die angebotenen Signaturen; unter "none" entfaellt der Katalog
+    └─ 400 tool_choice_violation / unsupported_tool_choice bei nicht auslieferbarer Wahl
        │
        ▼
  5. AcademicAI-Backend HTTP-Aufruf (academicai.provider)
     └─ Übertragung mit X-Client-ID / X-Client-Secret & Azure Prefix Cache
        │
        ▼
- 6. Parsing:
-    └─ parse_tool_calls (Extraktion von ```json ... ``` Calls)
+ 6. Parsing & Antwortpruefung:
+    ├─ parse_tool_calls (Extraktion von ```json ... ``` Calls)
+    └─ validate_result: Pflichtaufruf, erlaubter Name, parallel_tool_calls, Argument-Objekt (400 bei Verstoss)
        │
        ▼
  7. Humanisierung & Response-Glättung (academicai/humanization.py):
@@ -104,14 +108,22 @@ Da das AcademicAI-Backend native Tool-Calling-Felder ignoriert, nutzt der Proxy 
 
 1. **High-Density TypeScript Signatures (`_compact_tool_def`):**  
    Komprimiert Tool-Definitionen in einzeilige TypeScript-Signaturen mit Enums als Unions, getypten Arrays (`string[]`, `number[]`), Defaults und flachen Objekten (`filter?: {query, tags}`).
-2. **Prompt-Injektion & `tool_choice` Hard Enforcement (`inject_tools_into_messages`):**  
-   Injiziert Tools in den System-Prompt. Unterstützt harte Vorgaben (`tool_choice: "required"`, spezifische Tools oder `"none"`), die alternative Antworten verbieten. Ergänzend wird eine JSON-Erinnerungsnachricht ans Nachrichtenende angehängt.
-3. **Standardisierte Observation Tags (`academicai/transformation.py`):**  
-   Vorherige Tool-Ergebnisse werden als strukturierte `<tool_result id="{id}" name="{name}">\n{content}\n</tool_result>` Blöcke in die Benutzerhistorie überführt.
-4. **JSON-Repair & Extraktion (`parse_tool_calls`, `_repair_and_load_json`):**  
+2. **Prompt-Injektion (`inject_tools_into_messages`):**  
+   Injiziert **nur die nach der Toolwahl angebotenen** Tools in den System-Prompt. Ergänzend wird eine JSON-Erinnerungsnachricht ans Nachrichtenende angehängt.
+3. **Toolwahl-Durchsetzung (`academicai/tool_choice_enforcement.py`):**  
+   Prüfpfad **vor** der Serialisierung, gemeinsam für Chat-Completions (`/v1/chat/completions`) und Responses (`/v1/responses`):
+   - `canonical_tool_choice(raw, *, parallel_tool_calls=None)` ist der **einzige Rohleser**: er liest `type`, `allowed_tools`, `function`, `name` und `mode` gemeinsam und liefert genau einen Zustand `mode` | `single_name` | `allowed_names` | `parallel_ok` | `requires_call`. `app.py` und `responses.py` reichen `body.get("tool_choice")` nur in diesen Normalisierer und interpretieren die Rohschlüssel nicht selbst.
+   - **Präzedenz** (erster Treffer gewinnt): 1. `allowed_tools`-Schlüssel vorhanden → `type` fehlt oder `allowed_tools`, sonst `400`, das beide nennt; 2. `type == "allowed_tools"` → flache Form (`mode`/`tools` oberste Ebene, Default `auto`); 3. `type` in `auto`/`none`/`required` (case-insensitiv) → einfache Wahl, Tool-Name daneben ist Konflikt; 4. `type` fehlt oder `function` → benannte Wahl, Name Pflicht; 5. hosted → `400` als hosted benannt, sonst unbekannt → `400` `unknown tool_choice type`. `parallel_tool_calls` wird zuerst geprüft; innerhalb einer Stufe gilt Typ → Name → Teilmenge.
+   - `normalize_tool_choice` ist der dünne Adapter auf denselben Zustand: `none` | `auto` | `required` | `named{name}` | `allowed{names}` | `invalid{reason}`; die nicht interpretierbare Angabe wird erst in `plan_tools` als `400` ausgeliefert.
+   - `plan_tools` bestimmt den tatsächlichen Katalog: `none` → leer, JSON-Mode aus; `named` → genau eine Signatur; `allowed_tools` → nur die Teilmenge; `auto`/`required` → alle.
+   - `validate_result` prüft die Modellantwort: Pflichtaufruf, erlaubter Name, höchstens ein Aufruf bei `parallel_tool_calls: false`, Argumente als JSON-Objekt und — fehlt der `arguments`-Schlüssel — die Pflichtparameter des registrierten Schemas (`400`, wenn das Schema Pflichtparameter deklariert; sonst `{}`).
+   - **Verstoss** → HTTP `400` mit dem Body `{"error": {"code": ..., "message": ...}}` (`code: tool_choice_violation` bzw. `unsupported_tool_choice`) und Klartextgrund. Kein stilles Umbiegen: `tool_choice: "none"` liefert ein tool-förmiges Modellresultat als **Text** aus, und eine reine Textantwort bei `required`/benannter Wahl ist ein Fehler statt eines normalen Textendes. Ein hosted tool (`{"type": "web_search"}`) ist ebenfalls fail-closed `400`, weil die Emulation nur Funktions-Tools abbildet.
+4. **Standardisierte Observation Tags (`academicai/transformation.py`):**  
+   Vorherige Tool-Ergebnisse werden als strukturierte `<tool_result id="{id}" name="{name}">\n{content}\n</tool_result>` Blöcke in die Benutzerhistorie überführt. Unter `tool_choice: "none"` bleiben die Ergebnisse erhalten, die Aufruf-Records entfallen.
+5. **JSON-Repair & Extraktion (`parse_tool_calls`, `_repair_and_load_json`):**  
    Entfernt Trailing Commas, repariert unescapte Steuerzeichen/Newlines via `strict=False`, korrigiert Backslash-Escapes und isoliert `tool_call` bzw. `tool_calls` Payloads.
-5. **Fallback-Handling:**  
-   Falls das Modell JSON ausgibt, obwohl ein Mensch im Chat sitzt ([`is_human_readable_target`](../../academicai/humanization.py)), formatiert [`format_arbitrary_json_for_humans`](../../academicai/tool_emulation.py) das JSON in lesbaren Fließtext um.
+6. **Fallback-Handling:**  
+   Falls das Modell JSON ausgibt, obwohl ein Mensch im Chat sitzt ([`is_human_readable_target`](../../academicai/humanization.py)), formatiert [`format_arbitrary_json_for_humans`](../../academicai/tool_emulation.py) das JSON in lesbaren Fließtext um. Ein tool-förmiges Resultat auf diesem Pfad unterliegt derselben Toolwahl-Prüfung. Diese Umschreibung greift **nur** im JSON-Mode (Request mit angebotenen Tools) und auf dem reinen Textpfad, wenn `tool_choice: "none"` **und** der Request tatsächlich Tools mitgeschickt hat. `tool_choice: "none"` **ohne** Tools sowie ein Chat **ohne** Tools und ohne Textpfad-Wahl liefern die Modellantwort unverändert (Byte für Byte) aus.
 
 ---
 
@@ -217,7 +229,9 @@ Die Test-Suiten decken die sensiblen Transformations- und Sicherheitsheuristiken
 | :--- | :--- |
 | `test_characterization_endpoints.py` | Charakterisierungssuite für öffentliche Schnittstellenverträge (`GET /health`, `GET /internal/cost-status`, `GET /internal/opencode-models`, `GET /v1/models`, `POST /v1/chat/completions`) mittels `fastapi.testclient.TestClient`. |
 | `test_tool_emulation.py` | E2E- & Kern-Tests für JSON-Mode Responses und Fallback-Formatierer. |
-| `test_tool_emulation_unit.py` | Unit-Tests für TypeScript-Style Tool-Signaturen, hard `tool_choice` Enforcement, JSON-Repair Sanitization (Trailing Commas, Escapes) und `<tool_result>` XML-Tags. |
+| `test_tool_emulation_unit.py` | Unit-Tests für TypeScript-Style Tool-Signaturen, Prompt-Injektion je Toolwahl, JSON-Repair Sanitization (Trailing Commas, Escapes) und `<tool_result>` XML-Tags. |
+| `test_tool_choice_enforcement.py` | Vertrag der Toolwahl-Durchsetzung auf beiden Routen (JSON **und** SSE): `none`, benannte Wahl, `required`, `auto`, `allowed_tools` (verschachtelt und flach, `auto` und `required`), `parallel_tool_calls` (`false`, explizit `true`, unset, nicht-boolescher Wert), nicht-objektfähige Argumente, fehlender `arguments`-Schlüssel (mit und ohne Pflichtparameter im Schema), nicht interpretierbare Wahl und hosted tools (parametrisiert über den `_HOSTED_TOOL_TYPES`-Satz des Moduls). Gegen stille Koerzierung: ein Tool-Name neben `auto`/`none`/`required` und der Schlüssel `allowed_tools` neben einem anderen Typ (`none`, `required`, `function`, `web_search`) sind `400` `unsupported_tool_choice` auf beiden Routen, mit Positivkontrolle für die gültigen `allowed_tools`-Formen und `{"type":"Required"}`. Jeder Upstream-Aufruf wird mitgeschnitten, sodass Abweisungen belegen, dass kein Backend-Call stattfand, und Angebotsprüfungen („nur diese Signatur im Prompt“, „kein Katalog unter `none`“) direkt am abgefangenen `messages`-Body laufen; Erfolgs- und SSE-Fälle prüfen die Client-Antwort. Dazu die Regressionen, dass ein Chat **ohne** Tools **und** ein `none`-Request **ohne** Tools eine JSON-Antwort unverändert ausliefern, während `none` **mit** Tools die dokumentierte Human-Umschreibung behält. |
+| `test_tool_choice_canonical.py` | Strukturvertrag der Restrukturierung (Spec T1b): `canonical_tool_choice` als **einziger Rohleser**, die dokumentierte Präzedenz (Stufen 1–5) je ein Test, die **Totalität** über das Kreuzprodukt aus `type` (fehlend/String/Case-Varianten/`function`/`allowed_tools`/hosted/unbekannt/Nicht-String) × `allowed_tools` (fehlend/leer/eins/mehrere/überlappend/ungültiger `mode`) × `function`-Name (fehlend/leer/gesetzt/geflacht) × `parallel_tool_calls` (fehlend/`true`/`false`/Nicht-Bool) gegen einen unabhängigen Orakel-Ausdruck („gültiger Zustand" oder „400 mit benanntem Grund", nie eine stille Auslegung), Baseline-Kompatibilität (`{"type":"auto"}` wie `"auto"`, benannte Wahl in drei Schreibweisen, `{"type":"function"}` ohne Namen ist ein Fehler) und zwei AST-Guards: `app.py`/`responses.py` lesen die Rohschlüssel nicht, und im Enforcement-Modul liest nur `canonical_tool_choice` (samt delegierter Helfer) `type`/`allowed_tools`/`function`/`name`/`mode`. |
 | `test_multi_step_tool_emulation.py` | Mehrstufige Handoffs: Tool Call → Result → Next Call → Final Answer. |
 | `test_post_tool_guard.py` | Verhindert Endlosschleifen nach Tool-Fehlern oder phantomhaften Folgeaufrufen. |
 | `test_humanization_flow.py` | Unit- & Integrationstests für `academicai/humanization.py`: Zielkanal-Erkennung (`is_human_readable_target`: Messenger/OpenClaw vs. Cron-Override), User-Text-Extraktion (`last_user_text`: String, Multi-Part, Fallbacks), Prompt-Konstruktion (`build_humanization_messages`), Pass-Ausführung (`run_humanization_pass`: Erfolg, Fehler-Fallback, Empty-Content, Async-Callables) sowie Chat-Endpoint-Integration (`ENABLE_HUMANIZATION_PASS` Toggle). |

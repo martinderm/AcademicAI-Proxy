@@ -94,6 +94,12 @@ from academicai.tool_emulation import (
     inject_tools_into_messages,
     parse_tool_calls,
 )
+from academicai.tool_choice_enforcement import (
+    normalize_tool_choice,
+    plan_tools,
+    sanitize_history_for_text_path,
+    validate_result,
+)
 
 # Underscore aliases for backward compatibility and test monkeypatching
 _write_pid_file = write_pid_file
@@ -214,6 +220,10 @@ _INITIAL_DEFAULTS: dict[str, Any] = {
     "normalize_responses_request": normalize_responses_request,
     "build_responses_output": build_responses_output,
     "build_responses_sse_events": build_responses_sse_events,
+    "normalize_tool_choice": normalize_tool_choice,
+    "plan_tools": plan_tools,
+    "validate_result": validate_result,
+    "sanitize_history_for_text_path": sanitize_history_for_text_path,
     "enforce_chat_rate_limit": enforce_chat_rate_limit,
     "_enforce_chat_rate_limit": enforce_chat_rate_limit,
     "last_user_text": last_user_text,
@@ -467,9 +477,11 @@ async def _execute_completion_pipeline(
     tool_choice: Any = None,
     optional_params: Optional[dict[str, Any]] = None,
     stream: bool = False,
+    parallel_tool_calls: Optional[bool] = None,
 ) -> CanonicalResult:
     """
     Kanonische Completion-Pipeline für Chat-Completions und Responses API:
+    - Toolwahl vor der Serialisierung durchsetzen (Spec T1, eine Stelle für beide Routen)
     - User-Query-Erkennung
     - Post-Tool-Guard (Fokus auf finale Antwort nach Tool-Ergebnissen)
     - Tool-Emulation (TypeScript-Schema Prompt-Injection & tool_choice)
@@ -477,28 +489,54 @@ async def _execute_completion_pipeline(
     - Backend-Aufruf via _resolve_completion
     - Tool-Call Parsing, Respond-Content-Extraktion und Fallbacks
     - Optionaler Humanisierungs-Pass für Human-Targets
+
+    ``tool_choice: "none"`` nimmt den reinen Textpfad: kein Toolkatalog, keine
+    Tool-Anweisung, keine JSON-Hülle; ein tool-förmiges Modellresultat bleibt Text.
+    Die Human-Umschreibung einer JSON-Antwort gehört zum Tool-Kontext: sie greift
+    nur, wenn der Request tatsächlich Tool-Definitionen mitgeschickt hat.
+    Jeder Verstoss gegen die Toolwahl bricht mit einem 400 ``tool_choice_violation``
+    ab, bevor eine Antwort serialisiert wird.
     """
+    normalize_fn = _get_setting("normalize_tool_choice", normalize_tool_choice)
+    plan_fn = _get_setting("plan_tools", plan_tools)
+    validate_fn = _get_setting("validate_result", validate_result)
+
+    # Eine Prüfstelle: normalisierte Wahl -> Plan -> angebotene Definitionen.
+    plan = plan_fn(tools or [], normalize_fn(tool_choice, parallel_tool_calls=parallel_tool_calls))
+    decision = plan.decision
+    exposed_tools = plan.tools
+    tool_json_mode = plan.json_mode
+    has_tools = bool(exposed_tools)
+    # Hat der Request ueberhaupt Tools mitgeschickt? Unter ``tool_choice: "none"``
+    # ist ``exposed_tools`` immer leer; die Textpfad-Humanisierung haengt aber an
+    # der mitgeschickten Definition, nicht am ausgelieferten Katalog.
+    request_had_tools = bool(tools)
+
     user_text_fn = _get_setting("_last_user_text") or _get_setting("last_user_text", last_user_text)
     original_user_query = user_text_fn(messages)
 
-    has_tools = bool(tools)
-    if tool_choice is not None and not has_tools:
-        log.warning("tool_choice provided without tools; ignoring tool emulation for this request")
     log.info(
         f"incoming completion: model={model} stream={stream} "
-        f"roles={[m.get('role') for m in messages]} tools={len(tools)} has_tools={has_tools}"
+        f"roles={[m.get('role') for m in messages]} tools={len(tools)} "
+        f"exposed_tools={len(exposed_tools)} tool_choice={decision.mode} "
+        f"parallel_tool_calls={decision.allows_parallel} has_tools={has_tools}"
     )
 
-    # Bei Follow-up nach Tool-Result finale Antwort stärker priorisieren
-    post_tool_guard_fn = _get_setting("_apply_post_tool_guard") or _get_setting(
-        "apply_post_tool_guard", apply_post_tool_guard
-    )
-    messages = post_tool_guard_fn(messages, has_tools=has_tools)
+    if decision.is_text_path:
+        # Reiner Textpfad: keine Tool-Hülle in Prompt oder Historie.
+        sanitize_fn = _get_setting("sanitize_history_for_text_path", sanitize_history_for_text_path)
+        messages = sanitize_fn(messages)
+    else:
+        # Bei Follow-up nach Tool-Result finale Antwort stärker priorisieren
+        post_tool_guard_fn = _get_setting("_apply_post_tool_guard") or _get_setting(
+            "apply_post_tool_guard", apply_post_tool_guard
+        )
+        messages = post_tool_guard_fn(messages, has_tools=has_tools)
 
-    # Tool-Definitionen in System-Prompt injizieren
-    if tools:
+    # Tool-Definitionen in System-Prompt injizieren (nur die angebotenen)
+    if has_tools:
         inject_fn = _get_setting("inject_tools_into_messages", inject_tools_into_messages)
-        messages = inject_fn(messages, tools, tool_choice=tool_choice)
+        messages = inject_fn(messages, exposed_tools, tool_choice=decision)
 
     human_target_fn = _get_setting("_is_human_readable_target") or _get_setting(
         "is_human_readable_target", is_human_readable_target
@@ -518,8 +556,9 @@ async def _execute_completion_pipeline(
         if model and "gpt-5" in model:
             optional.setdefault("verbosity", _get_setting("DEFAULT_CHAT_VERBOSITY", DEFAULT_CHAT_VERBOSITY))
 
-    # response_format: bei Tool-Emulation JSON-Mode erzwingen
-    if tools:
+    # response_format: bei Tool-Emulation JSON-Mode erzwingen; der reine Textpfad
+    # (tool_choice "none") sendet bewusst keine JSON-Huelle.
+    if tool_json_mode:
         optional["response_format"] = {"type": "json_object"}
     elif "response_format" in optional:
         rf = optional.get("response_format")
@@ -551,7 +590,8 @@ async def _execute_completion_pipeline(
     # JSON-Mode Response verarbeiten (nur wenn Tools im Request waren)
     tool_calls_data = []
     human_target = human_target_hint
-    if has_tools:
+    raw_answer_text = content
+    if tool_json_mode:
         tool_calls_data = parse_tool_calls(content)
         if tool_calls_data:
             names = [c.get("name", "?") for c in tool_calls_data]
@@ -581,6 +621,34 @@ async def _execute_completion_pipeline(
                             log.warning(f"json_mode parse failed, using raw content: {content[:120]}")
                 else:
                     log.warning("json_mode: arbitrary JSON on non-human target, keeping raw content")
+
+        # Antwortpruefung: die Antwort muss die Toolwahl erfuellen. Ein Verstoss
+        # ist ein expliziter 400er, kein plausibel aussehendes Ergebnis.
+        validate_fn(
+            decision,
+            tool_calls_data,
+            raw_answer_text,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_definitions=exposed_tools,
+        )
+    else:
+        # Kein JSON-Mode. Nur der reine Textpfad (``tool_choice: "none"``) hat eine
+        # eigene Textbehandlung; ein Request ohne Tools und ohne Textpfad-Wahl
+        # verhaelt sich exakt wie vor der Durchsetzung (Content unveraendert).
+        # Die Human-Umschreibung gehoert zum Tool-Kontext: ohne mitgeschickte
+        # Tool-Definition bleibt die Antwort Byte fuer Byte stehen (Baseline).
+        if decision.is_text_path and request_had_tools:
+            log.info(f"text path: tool_choice={decision.mode} content_len={len(content)}")
+            if human_target:
+                human_text = format_arbitrary_json_for_humans(content)
+                if human_text is not None:
+                    log.warning(f"text path: arbitrary JSON -> human text (human target): {content[:80]}")
+                    content = human_text
+        elif decision.is_text_path:
+            log.info(
+                f"text path without tools: tool_choice={decision.mode} "
+                f"content_len={len(content)} -- content unchanged"
+            )
 
     # Optionaler zweiter Pass: natürliche Endantwort für Human-Channels
     enable_humanization = _get_setting("ENABLE_HUMANIZATION_PASS", ENABLE_HUMANIZATION_PASS)
@@ -645,6 +713,9 @@ async def chat_completions(request: Request, key: str = Depends(verify_key)):
 
     tools = body.get("tools") or body.get("functions") or []
     tool_choice = body.get("tool_choice")
+    # Roh weiterreichen; normalisiert und durchgesetzt wird die Toolwahl an der
+    # gemeinsamen Pruefstelle (academicai/tool_choice_enforcement.py).
+    parallel_tool_calls = body.get("parallel_tool_calls")
     want_stream = bool(body.get("stream"))
 
     cost_cache_fn = _get_setting("_get_cost_cache_with_lazy_refresh") or _get_setting("get_cost_cache_with_lazy_refresh", get_cost_cache_with_lazy_refresh)
@@ -676,6 +747,7 @@ async def chat_completions(request: Request, key: str = Depends(verify_key)):
             tool_choice=tool_choice,
             optional_params=optional,
             stream=want_stream,
+            parallel_tool_calls=parallel_tool_calls,
         )
     except (HTTPException, AcademicAIError):
         raise
@@ -793,6 +865,8 @@ async def responses(request: Request, key: str = Depends(verify_key)):
 
     normalizer = _get_setting("normalize_responses_request", normalize_responses_request)
     model, messages, tools, tool_choice, optional = normalizer(body)
+    # Roh weiterreichen; die gemeinsame Pruefstelle normalisiert die Toolwahl.
+    parallel_tool_calls = body.get("parallel_tool_calls")
     want_stream = bool(body.get("stream"))
 
     if "extra_body" in body and "tailoredAiId" in body["extra_body"]:
@@ -813,6 +887,7 @@ async def responses(request: Request, key: str = Depends(verify_key)):
             tool_choice=tool_choice,
             optional_params=optional,
             stream=want_stream,
+            parallel_tool_calls=parallel_tool_calls,
         )
     except (HTTPException, AcademicAIError):
         raise
