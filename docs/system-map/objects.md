@@ -95,12 +95,14 @@ Die Toolwahl wird **vor** der Serialisierung geprüft — an genau einer Stelle,
 
 | Funktion | Ergebnis |
 | :--- | :--- |
-| `canonical_tool_choice(raw, *, parallel_tool_calls=None)` | **einziger Rohleser**: genau ein kanonischer Zustand `mode` \| `single_name` \| `allowed_names` \| `parallel_ok` \| `requires_call`; jede unzulässige Kombination → `400` |
+| `canonical_tool_choice(raw, *, parallel_tool_calls=None)` | **einziger Rohleser der tool_choice-Angabe im Enforcement-Modul**: genau ein kanonischer Zustand `mode` \| `single_name` \| `allowed_names` \| `parallel_ok` \| `requires_call`; jede unzulässige Kombination → `400` |
 | `normalize_tool_choice(raw, *, parallel_tool_calls=None)` | derselbe Zustand als `ToolChoiceDecision` (`none` \| `auto` \| `required` \| `named{name}` \| `allowed{names}` \| `invalid{reason}`) |
 | `plan_tools(tools, decision)` | anzubietende Tool-Definitionen + JSON-Mode-Flag |
 | `validate_result(decision, parsed_calls, raw_answer_text, *, parallel_tool_calls=None, tool_definitions=None)` | typisierte Ausnahme bei Verstoss |
 
-**Einziger Rohleser.** `canonical_tool_choice` liest die gesamte Client-Angabe (`type`, `allowed_tools`, `function`, `name`, `mode`) gemeinsam und liefert genau einen Zustand mit den fünf Feldern `mode`, `single_name`, `allowed_names`, `parallel_ok`, `requires_call` — ohne Zweitschreibweise eines Feldes (`name` neben `single_name`, `allows_parallel` neben `parallel_ok`). Kein anderer Codepfad liest diese Rohschlüssel; `app.py` und `responses.py` reichen `body.get("tool_choice")` nur in den Normalisierer und konsumieren ausschließlich den normalisierten Zustand. `normalize_tool_choice` ist ein dünner Adapter auf denselben Zustand (bestehende Aufrufer und Suiten).
+**Einziger Rohleser der tool_choice-Angabe im Enforcement-Modul.** `canonical_tool_choice` liest die gesamte Client-Angabe (`type`, `allowed_tools`, `function`, `name`, `mode`) gemeinsam und liefert genau einen Zustand mit den fünf Feldern `mode`, `single_name`, `allowed_names`, `parallel_ok`, `requires_call` — ohne Zweitschreibweise eines Feldes (`name` neben `single_name`, `allows_parallel` neben `parallel_ok`). Innerhalb des Enforcement-Moduls liest kein anderer Codepfad diese Rohschlüssel; `app.py` und `responses.py` reichen `body.get("tool_choice")` nur in den Normalisierer und konsumieren ausschließlich den normalisierten Zustand. `normalize_tool_choice` ist ein dünner Adapter auf denselben Zustand (bestehende Aufrufer und Suiten).
+
+**Grenze dieser Aussage:** `academicai/tool_emulation.py` liest `function` und `name` weiterhin selbst, um den System-Prompt mit den Tool-Signaturen zu bauen (`_extract_specific_tool_name`). Über HTTP ist das kein Umgehungspfad, weil `app.py` die bereits normalisierte Entscheidung übergibt; für direkte Aufrufer der Emulations-Helfer ist es aber ein zweiter Rohleser. Genau diese Lücke schließt T1d (striktes Eingangsschema mit genau einem tabellengesteuerten Leser); bis dahin gilt die Aussage oben ausschließlich für das Enforcement-Modul.
 
 **Dokumentierte Präzedenz** (erster Treffer gewinnt, in genau dieser Reihenfolge):
 
