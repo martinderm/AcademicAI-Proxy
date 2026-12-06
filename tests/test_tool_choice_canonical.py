@@ -1388,17 +1388,11 @@ def test_g_tool_emulation_does_not_interpret_the_raw_declaration():
 
 
 # ---------------------------------------------------------------------------
-# H) The canonical function is the only place reading the raw keys
+# H) The canonical function is the only place *interpreting* the raw keys
 # ---------------------------------------------------------------------------
 
 ENFORCEMENT_MODULE = Path(tool_choice_enforcement.__file__)
 RAW_CHOICE_KEYS = frozenset({"type", "allowed_tools", "function", "name", "mode"})
-
-
-def first_parameter(node: ast.AST) -> str:
-    """The name of a function's first parameter (``""`` when it has none)."""
-    params = getattr(getattr(node, "args", None), "args", [])
-    return params[0].arg if params else ""
 
 
 def reachable_functions(functions: dict[str, ast.AST], entries: list[str]) -> set[str]:
@@ -1528,31 +1522,6 @@ def own_nodes(node: ast.AST) -> list[ast.AST]:
             continue
         stack.extend(ast.iter_child_nodes(child))
     return collected
-
-
-def delegated_functions(functions: dict[str, ast.AST], entry: str) -> set[str]:
-    """``entry`` plus everything it reaches through direct calls (transitively)."""
-    calls: dict[str, set[str]] = {}
-    for name, node in functions.items():
-        targets: set[str] = set()
-        for child in own_nodes(node):
-            if isinstance(child, ast.Call):
-                func = child.func
-                if isinstance(func, ast.Name):
-                    targets.add(func.id)
-                elif isinstance(func, ast.Attribute):
-                    targets.add(func.attr)
-        calls[name] = targets
-
-    reached: set[str] = set()
-    pending = [entry]
-    while pending:
-        current = pending.pop()
-        if current in reached:
-            continue
-        reached.add(current)
-        pending.extend(calls.get(current, set()) & set(functions))
-    return reached
 
 
 def test_h_app_and_responses_do_not_read_the_raw_choice_keys():
@@ -1772,10 +1741,11 @@ def test_h_a_renamed_parameter_reader_in_the_emulation_helpers_is_caught():
             "would hide a real reader"
         )
 
-    # The entry points plus everything they reach. A renamed reader one hop away
-    # (E7: `_requires_tool_call` delegating to `_peek_type(value)`) is exactly as
-    # much a second interpreter as an inline one, and it survived the whole suite
-    # before this was pinned.
+    # Every function in the module is scanned, not only the entry points: that is
+    # what kills a renamed reader one hop away (E7: `_requires_tool_call`
+    # delegating to `_peek_type(value)`). The call-graph walk below is therefore
+    # redundant for coverage -- it is kept only to name which functions are
+    # *reachable* from a choice helper. Scan scope, honestly: whole module.
     covered = reachable_functions(functions, choice_helpers)
 
     offenders = [

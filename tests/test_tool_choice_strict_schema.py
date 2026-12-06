@@ -2021,6 +2021,38 @@ def test_j_a_size_violation_is_413_and_a_non_object_entry_is_422():
     assert too_many is not None and too_many.status == 413, too_many
 
 
+def test_j_the_size_limit_is_inclusive_at_its_exact_boundary():
+    """
+    Exactly `max_schema_chars` characters pass; one more is a 413.
+
+    Review round 3 (M3) found that no test sat on the boundary, so changing
+    ``size > max_schema_chars`` to ``>=`` stayed green. This pins the boundary from
+    both sides, measured with the same serialisation the guard uses.
+    """
+    import json
+
+    from academicai.tool_choice_enforcement import limit_tool_choice_subset
+
+    entry = {"name": "alpha", "description": ""}
+    # Die Grenze so waehlen, dass sie exakt der serialisierten Laenge entspricht.
+    exact = len(json.dumps(entry, ensure_ascii=False))
+    body = {"tool_choice": {"allowed_tools": {"mode": "auto", "tools": [entry]}}}
+
+    at_limit = limit_tool_choice_subset(
+        body, max_entries=64, max_schema_chars=exact
+    )
+    assert at_limit is None, (
+        f"an entry of exactly {exact} characters was rejected; the size limit is off by one"
+    )
+
+    below = limit_tool_choice_subset(
+        body, max_entries=64, max_schema_chars=exact - 1
+    )
+    assert below is not None and below.status == 413, (
+        f"an entry of {exact} characters was not rejected at a limit of {exact - 1}: {below}"
+    )
+
+
 def test_j_the_request_guard_still_accepts_a_legal_subset():
     """Non-vacuity: the new guard must not reject a normal subset."""
     from academicai.request_guards import validate_chat_request_body
@@ -2046,17 +2078,29 @@ def test_j_the_request_guard_still_accepts_a_legal_subset():
 
 @pytest.fixture()
 def guarded_client(monkeypatch):
-    """An app client whose upstream is never reached (the guard must fire first)."""
-    import academicai.app as app_module
+    """
+    An app client whose upstream is provably never reached.
+
+    The stub patches the **real seam** the pipeline calls
+    (``server.academicai.completion``), not a name that merely sounds right. An
+    earlier version patched ``app.execute_completion`` with ``raising=False`` --
+    a function that exists nowhere in the repo. The patch silently created a dead
+    attribute, the legal control request reached the real upstream, and
+    ``attempted`` stayed empty, so the "no upstream call" assertion proved nothing.
+    ``raising=True`` (the default) makes a wrong target fail loudly instead.
+    """
+    import server
     from fastapi.testclient import TestClient
 
+    app_module = server
     attempted: list[str] = []
 
-    def refuse(*args, **kwargs):  # noqa: ANN002, ANN003
+    async def refuse(*args, **kwargs):  # noqa: ANN002, ANN003
         attempted.append("upstream")
         raise AssertionError("the upstream was called; the guard did not fire first")
 
-    monkeypatch.setattr(app_module, "execute_completion", refuse, raising=False)
+    monkeypatch.setattr(app_module.academicai, "completion", refuse)
+
     client = TestClient(app_module.app)
     headers = {"Authorization": f"Bearer {app_module.API_KEY}"}
     return client, headers, attempted

@@ -18,7 +18,6 @@ from typing import Any, Optional
 from fastapi import HTTPException, Request
 
 import academicai.config as config
-from academicai.errors import AcademicAIError
 
 log = logging.getLogger("proxy")
 
@@ -204,8 +203,6 @@ def validate_tool_choice_declaration(
         -- dieselbe Antwort wie für ``tools``, damit ein Client beide Grenzen
         gleich behandelt. ``422``, wenn ein Eintrag kein Objekt ist.
     """
-    from fastapi import HTTPException
-
     from academicai.tool_choice_enforcement import limit_tool_choice_subset
 
     violation = limit_tool_choice_subset(
