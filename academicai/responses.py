@@ -292,6 +292,15 @@ def build_responses_sse_events(
     resp_id = completion_id if completion_id.startswith("resp_") else f"resp_{completion_id}"
     resp_usage = _normalize_responses_usage(usage)
 
+    # Spec T2.4: `sequence_number` gehoert dem *Stream*, nicht dem Item. Ein Zaehler
+    # ueber alle Events, beginnend bei 0, ohne Luecke und ohne Dopplung.
+    counter = [0]
+
+    def _emit(event: dict[str, Any]) -> str:
+        event["sequence_number"] = counter[0]
+        counter[0] += 1
+        return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+
     # 1. response.created
     created_event = {
         "type": "response.created",
@@ -305,7 +314,7 @@ def build_responses_sse_events(
             "usage": None,
         },
     }
-    yield f"event: response.created\ndata: {json.dumps(created_event, ensure_ascii=False)}\n\n"
+    yield _emit(created_event)
 
     # 2. response.in_progress
     in_progress_event = {
@@ -320,7 +329,7 @@ def build_responses_sse_events(
             "usage": None,
         },
     }
-    yield f"event: response.in_progress\ndata: {json.dumps(in_progress_event, ensure_ascii=False)}\n\n"
+    yield _emit(in_progress_event)
 
     output_items: list[dict[str, Any]] = []
 
@@ -344,6 +353,7 @@ def build_responses_sse_events(
             ev_added = {
                 "type": "response.output_item.added",
                 "output_index": idx,
+                "item_id": item_id,
                 "item": {
                     "id": item_id,
                     "type": "function_call",
@@ -353,7 +363,7 @@ def build_responses_sse_events(
                     "arguments": "",
                 },
             }
-            yield f"event: response.output_item.added\ndata: {json.dumps(ev_added, ensure_ascii=False)}\n\n"
+            yield _emit(ev_added)
 
             if delay_ms > 0:
                 time.sleep(delay_ms / 1000.0)
@@ -362,19 +372,21 @@ def build_responses_sse_events(
             ev_delta = {
                 "type": "response.function_call_arguments.delta",
                 "output_index": idx,
+                "item_id": item_id,
                 "call_id": call_id,
                 "delta": args_str,
             }
-            yield f"event: response.function_call_arguments.delta\ndata: {json.dumps(ev_delta, ensure_ascii=False)}\n\n"
+            yield _emit(ev_delta)
 
             # function_call_arguments.done
             ev_fcdone = {
                 "type": "response.function_call_arguments.done",
                 "output_index": idx,
+                "item_id": item_id,
                 "call_id": call_id,
                 "arguments": args_str,
             }
-            yield f"event: response.function_call_arguments.done\ndata: {json.dumps(ev_fcdone, ensure_ascii=False)}\n\n"
+            yield _emit(ev_fcdone)
 
             completed_item = {
                 "id": item_id,
@@ -387,9 +399,10 @@ def build_responses_sse_events(
             ev_itemdone = {
                 "type": "response.output_item.done",
                 "output_index": idx,
+                "item_id": item_id,
                 "item": completed_item,
             }
-            yield f"event: response.output_item.done\ndata: {json.dumps(ev_itemdone, ensure_ascii=False)}\n\n"
+            yield _emit(ev_itemdone)
 
             output_items.append(completed_item)
     else:
@@ -410,7 +423,7 @@ def build_responses_sse_events(
                 "content": [],
             },
         }
-        yield f"event: response.output_item.added\ndata: {json.dumps(ev_added, ensure_ascii=False)}\n\n"
+        yield _emit(ev_added)
 
         # content_part.added
         ev_cpart = {
@@ -419,7 +432,7 @@ def build_responses_sse_events(
             "content_index": 0,
             "part": {"type": "output_text", "text": ""},
         }
-        yield f"event: response.content_part.added\ndata: {json.dumps(ev_cpart, ensure_ascii=False)}\n\n"
+        yield _emit(ev_cpart)
 
         if delay_ms > 0:
             time.sleep(delay_ms / 1000.0)
@@ -431,7 +444,7 @@ def build_responses_sse_events(
             "content_index": 0,
             "delta": content,
         }
-        yield f"event: response.output_text.delta\ndata: {json.dumps(ev_delta, ensure_ascii=False)}\n\n"
+        yield _emit(ev_delta)
 
         # output_text.done
         ev_tdone = {
@@ -440,7 +453,7 @@ def build_responses_sse_events(
             "content_index": 0,
             "text": content,
         }
-        yield f"event: response.output_text.done\ndata: {json.dumps(ev_tdone, ensure_ascii=False)}\n\n"
+        yield _emit(ev_tdone)
 
         # content_part.done
         ev_cpdone = {
@@ -449,7 +462,7 @@ def build_responses_sse_events(
             "content_index": 0,
             "part": {"type": "output_text", "text": content},
         }
-        yield f"event: response.content_part.done\ndata: {json.dumps(ev_cpdone, ensure_ascii=False)}\n\n"
+        yield _emit(ev_cpdone)
 
         completed_msg = {
             "id": msg_id,
@@ -463,7 +476,7 @@ def build_responses_sse_events(
             "output_index": 0,
             "item": completed_msg,
         }
-        yield f"event: response.output_item.done\ndata: {json.dumps(ev_itemdone, ensure_ascii=False)}\n\n"
+        yield _emit(ev_itemdone)
 
         output_items.append(completed_msg)
 
@@ -480,4 +493,4 @@ def build_responses_sse_events(
             "usage": resp_usage,
         },
     }
-    yield f"event: response.completed\ndata: {json.dumps(ev_completed, ensure_ascii=False)}\n\n"
+    yield _emit(ev_completed)
