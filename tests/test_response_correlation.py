@@ -120,15 +120,60 @@ def test_a_item_id_matches_the_non_streaming_path_for_every_item_event():
 
     seen = set()
     for event in item_events:
-        item_id = event.get("item_id") or (event.get("item") or {}).get("id")
+        # Deliberately NO fallback to the nested item id: the top-level field is the
+        # contract, and a fallback would hide its removal.
+        item_id = event.get("item_id")
         assert item_id, (
-            f"event {event.get('type')} carries no item_id; it must be one of "
-            f"{expected_ids}"
+            f"event {event.get('type')} carries no top-level item_id; it must be one "
+            f"of {expected_ids}"
         )
         seen.add(item_id)
     assert seen <= set(expected_ids), (
         f"streamed item ids {sorted(seen)} do not match the non-streaming ids "
         f"{expected_ids}"
+    )
+
+
+def test_a_the_text_path_carries_its_item_id_on_every_event():
+    """
+    The message path (no tool calls) must carry item_id too -- F1 from round 1.
+
+    Its id is `msg_<completion_id>`, identical in the streaming and non-streaming
+    builders, so a client can correlate the two. Only the nested `item.id` was
+    present before; the top-level field was missing on all six events.
+    """
+    events = _sse_events([])
+
+    expected = responses_module.build_responses_output(
+        completion_id="resp_test",
+        created_ts=1,
+        model="gpt-5-mini",
+        content="hello",
+        tool_calls_data=[],
+        usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    )["output"][0]["id"]
+    assert expected.startswith("msg_"), expected
+
+    item_events = [
+        event
+        for event in events
+        if event.get("type")
+        in {
+            "response.output_item.added",
+            "response.output_item.done",
+            "response.content_part.added",
+            "response.content_part.done",
+            "response.output_text.delta",
+            "response.output_text.done",
+        }
+    ]
+    assert item_events, "no per-item events in the text stream"
+
+    missing = [
+        event.get("type") for event in item_events if event.get("item_id") != expected
+    ]
+    assert not missing, (
+        f"these text-path events do not carry item_id={expected!r}: {missing}"
     )
 
 
@@ -243,27 +288,82 @@ def test_c_the_result_can_be_matched_to_the_right_call():
         f"the beta call must carry call_second, got {markers.get('beta')!r}"
     )
 
-    # Each result names the id of the call whose arguments it belongs to, even
-    # though the results arrive in the opposite order.
-    for result_id, expected_call in (
-        ("call_second", "beta"),
+    # Parse the result tags out of the transcript: the pairing must be read from
+    # the serialised text, not restated as literals.
+    results = {
+        match.group(1): match.group(2)
+        for match in re.finditer(
+            r'<tool_result id="([^"]+)"[^>]*>\s*(RESULT-\w+)', transcript
+        )
+    }
+    assert set(results) == {"call_first", "call_second"}, results
+
+    # Each call's argument tells which result belongs to it.
+    expected_result = {"alpha": "RESULT-ALPHA", "beta": "RESULT-BETA"}
+    for call_id, call_args in (
         ("call_first", "alpha"),
+        ("call_second", "beta"),
     ):
-        assert markers[expected_call] == result_id, (
-            f"the {expected_call} result names {result_id} but the call carries "
-            f"{markers[expected_call]!r}"
+        assert markers[call_args] == call_id, (
+            f"the {call_args} call carries {markers[call_args]!r}, expected {call_id}"
+        )
+        assert results[call_id] == expected_result[call_args], (
+            f"the result of call {call_id} is {results[call_id]!r}, expected "
+            f"{expected_result[call_args]!r}"
         )
 
 
-def test_c_the_old_marker_form_without_an_id_is_still_parsed():
+def test_c_a_call_without_an_id_still_writes_the_old_marker_form():
     """
-    Hard requirement: the old format must keep working.
+    The writer, not a parser, is what has to stay compatible.
 
-    Stored transcripts and test doubles use `[Tool call: name(args)]` with no id.
-    If the parser only accepted the new form, those would break silently.
+    There is no production code that reads `[Tool call: ...]` -- the backend model
+    is the only reader. The real property is that a call without a usable id still
+    produces exactly the old line, so an id-less transcript is not mangled. This
+    goes through the real serialisation entry point, so it can actually fail.
     """
-    old_transcript = "[Tool call: lookup({\"q\":\"alpha\"})]"
-    markers = _call_marker_ids(old_transcript)
-    assert markers == {"alpha": None}, (
-        f"the old marker form is no longer recognised: {markers}"
+    messages = [
+        {"role": "user", "content": "look it up"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": '{"q":"alpha"}'},
+                }
+            ],
+        },
+    ]
+    body = transformation.build_request_body("gpt-5-mini", messages, {})
+    transcript = "\n".join(str(m.get("content") or "") for m in body["messages"])
+
+    assert '[Tool call: lookup({"q":"alpha"})]' in transcript, (
+        f"a call without an id no longer produces the old marker line: {transcript!r}"
     )
+    assert "id=" not in transcript, (
+        f"an id-less call invented an identifier: {transcript!r}"
+    )
+
+
+def test_c_an_empty_id_also_falls_back_to_the_old_form():
+    """Whitespace-only ids behave like a missing one: the old line, no empty id=."""
+    messages = [
+        {"role": "user", "content": "look it up"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "   ",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": '{"q":"beta"}'},
+                }
+            ],
+        },
+    ]
+    body = transformation.build_request_body("gpt-5-mini", messages, {})
+    transcript = "\n".join(str(m.get("content") or "") for m in body["messages"])
+
+    assert '[Tool call: lookup({"q":"beta"})]' in transcript, transcript
+    assert 'id=""' not in transcript, transcript

@@ -78,7 +78,7 @@ Das AcademicAI-Backend unterstützt ausschließlich die Rollen **`user`** und **
 | :--- | :--- | :--- |
 | `system` | `user` | Inhalt wird an den Beginn der allerersten `user`-Message eingefügt (Sticky System Message / Azure Prefix Caching). |
 | `tool` | `user` | Standardisiertes Observation-Tag: `<tool_result id="<tool_call_id>" name="<tool_name>">\n<content>\n</tool_result>` (Attribute werden bei Fehlen weggelassen). |
-| `assistant` (mit `tool_calls`) | `assistant` | Formatiert als `[Tool call: <name>(<arguments>)]`. |
+| `assistant` (mit `tool_calls`) | `assistant` | Formatiert als `[Tool call id="<call_id>": <name>(<arguments>)]`; ohne brauchbare `call_id` faellt der Writer auf die alte Form `[Tool call: <name>(<arguments>)]` zurueck. Einen Parser fuer diese Zeile gibt es im Proxy nicht — sie ist fuer das Backend-Modell, und `id="…"` macht zwei gleichnamige Aufrufe mit verschiedenen Argumenten zuordenbar. |
 | Aufeinanderfolgende gleiche Rollen | `user`/`assistant` | Werden zu einer einzigen Nachricht mit `\n\n` zusammengeführt. |
 
 ### `ToolCall` & High-Density TypeScript Signatures ([`academicai/tool_emulation.py`](../../academicai/tool_emulation.py))

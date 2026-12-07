@@ -415,6 +415,7 @@ def build_responses_sse_events(
         ev_added = {
             "type": "response.output_item.added",
             "output_index": 0,
+            "item_id": msg_id,
             "item": {
                 "id": msg_id,
                 "type": "message",
@@ -429,6 +430,7 @@ def build_responses_sse_events(
         ev_cpart = {
             "type": "response.content_part.added",
             "output_index": 0,
+            "item_id": msg_id,
             "content_index": 0,
             "part": {"type": "output_text", "text": ""},
         }
@@ -441,6 +443,7 @@ def build_responses_sse_events(
         ev_delta = {
             "type": "response.output_text.delta",
             "output_index": 0,
+            "item_id": msg_id,
             "content_index": 0,
             "delta": content,
         }
@@ -450,6 +453,7 @@ def build_responses_sse_events(
         ev_tdone = {
             "type": "response.output_text.done",
             "output_index": 0,
+            "item_id": msg_id,
             "content_index": 0,
             "text": content,
         }
@@ -459,6 +463,7 @@ def build_responses_sse_events(
         ev_cpdone = {
             "type": "response.content_part.done",
             "output_index": 0,
+            "item_id": msg_id,
             "content_index": 0,
             "part": {"type": "output_text", "text": content},
         }
@@ -474,6 +479,7 @@ def build_responses_sse_events(
         ev_itemdone = {
             "type": "response.output_item.done",
             "output_index": 0,
+            "item_id": msg_id,
             "item": completed_msg,
         }
         yield _emit(ev_itemdone)
