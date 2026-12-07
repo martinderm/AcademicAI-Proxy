@@ -926,6 +926,7 @@ async def responses(request: Request, key: str = Depends(verify_key)):
                 tool_calls_data=result.tool_calls_data,
                 usage=result.usage,
                 delay_ms=stream_delay_ms,
+                finish_reason=result.finish_reason,
             ),
             media_type="text/event-stream",
             headers=response_headers,
@@ -940,6 +941,7 @@ async def responses(request: Request, key: str = Depends(verify_key)):
             content=result.content,
             tool_calls_data=result.tool_calls_data,
             usage=result.usage,
+            finish_reason=result.finish_reason,
         ),
         headers=response_headers,
     )
