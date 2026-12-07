@@ -183,6 +183,26 @@ def normalize_responses_request(
     return model, messages, standardized_tools, tool_choice, optional
 
 
+#: Welcher `finish_reason` eine unvollstaendige Antwort bedeutet, und mit welchem
+#: Grund. Alles andere ist ein normaler Abschluss.
+#:
+#: Spec T4a: ein abgeschnittenes Ergebnis darf nicht als ``completed`` erscheinen.
+#: Die Zuordnung steht hier an einer Stelle, damit der nicht-streamende Pfad und
+#: die SSE-Folge nicht auseinanderlaufen koennen.
+_INCOMPLETE_REASONS: dict[str, str] = {
+    "length": "max_output_tokens",
+    "content_filter": "content_filter",
+}
+
+
+def _response_status(finish_reason: Optional[str]) -> tuple[str, Optional[dict[str, str]]]:
+    """``(status, incomplete_details)`` für einen ``finish_reason``."""
+    reason = _INCOMPLETE_REASONS.get(str(finish_reason or "").strip().lower())
+    if reason is None:
+        return "completed", None
+    return "incomplete", {"reason": reason}
+
+
 def _normalize_responses_usage(usage: Optional[dict[str, Any]]) -> dict[str, Any]:
     """
     Normalisiert das Usage-Dict für die OpenAI Responses API (input_tokens / output_tokens)
@@ -221,6 +241,7 @@ def build_responses_output(
     content: str,
     tool_calls_data: list[dict[str, Any]],
     usage: dict[str, Any],
+    finish_reason: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Serialisiert das kanonische Completion-Ergebnis in die OpenAI Responses API
@@ -228,6 +249,8 @@ def build_responses_output(
     """
     resp_id = completion_id if completion_id.startswith("resp_") else f"resp_{completion_id}"
     resp_usage = _normalize_responses_usage(usage)
+    status, incomplete_details = _response_status(finish_reason)
+    item_status = "completed" if status == "completed" else "incomplete"
     output_items: list[dict[str, Any]] = []
 
     if tool_calls_data:
@@ -245,7 +268,7 @@ def build_responses_output(
             output_items.append({
                 "id": f"item_{call_id}",
                 "type": "function_call",
-                "status": "completed",
+                "status": item_status,
                 "call_id": call_id,
                 "name": name,
                 "arguments": args_str,
@@ -254,7 +277,7 @@ def build_responses_output(
         output_items.append({
             "id": f"msg_{completion_id}",
             "type": "message",
-            "status": "completed",
+            "status": item_status,
             "role": "assistant",
             "content": [
                 {
@@ -268,7 +291,8 @@ def build_responses_output(
         "id": resp_id,
         "object": "response",
         "created_at": created_ts,
-        "status": "completed",
+        "status": status,
+        "incomplete_details": incomplete_details,
         "model": model,
         "output": output_items,
         "usage": resp_usage,
@@ -284,6 +308,7 @@ def build_responses_sse_events(
     tool_calls_data: list[dict[str, Any]],
     usage: dict[str, Any],
     delay_ms: int = 0,
+    finish_reason: Optional[str] = None,
 ) -> Iterator[str]:
     """
     Erzeugt einen Generator von Server-Sent Events (SSE) gemäß der
@@ -291,6 +316,8 @@ def build_responses_sse_events(
     """
     resp_id = completion_id if completion_id.startswith("resp_") else f"resp_{completion_id}"
     resp_usage = _normalize_responses_usage(usage)
+    status, incomplete_details = _response_status(finish_reason)
+    item_status = "completed" if status == "completed" else "incomplete"
 
     # Spec T2.4: `sequence_number` gehoert dem *Stream*, nicht dem Item. Ein Zaehler
     # ueber alle Events, beginnend bei 0, ohne Luecke und ohne Dopplung.
@@ -391,7 +418,7 @@ def build_responses_sse_events(
             completed_item = {
                 "id": item_id,
                 "type": "function_call",
-                "status": "completed",
+                "status": item_status,
                 "call_id": call_id,
                 "name": name,
                 "arguments": args_str,
@@ -472,7 +499,7 @@ def build_responses_sse_events(
         completed_msg = {
             "id": msg_id,
             "type": "message",
-            "status": "completed",
+            "status": item_status,
             "role": "assistant",
             "content": [{"type": "output_text", "text": content}],
         }
@@ -493,7 +520,8 @@ def build_responses_sse_events(
             "id": resp_id,
             "object": "response",
             "created_at": created_ts,
-            "status": "completed",
+            "status": status,
+            "incomplete_details": incomplete_details,
             "model": model,
             "output": output_items,
             "usage": resp_usage,
