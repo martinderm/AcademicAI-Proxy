@@ -1806,7 +1806,9 @@ def test_j_the_declared_paths_helper_reads_only_direct_keys():
 
 
 @pytest.mark.parametrize("entries", [20, 40])
-def test_j_deeply_nested_parameters_are_interpreted_in_constant_time(entries):
+def test_j_deeply_nested_parameters_are_interpreted_in_constant_time(
+    entries, pinned_limits
+):
     """
     The review's own bodies must be fast, not merely correct.
 
