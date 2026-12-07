@@ -1704,9 +1704,32 @@ def _legal_subset_body(route: str) -> dict:
     )
 
 
+#: Die Grenze, gegen die die Grenz-Tests dieser Datei pruefen. Sie wird
+#: **gesetzt**, nicht geerbt: die Suite sieht die ``.env`` ihrer Umgebung, und im
+#: Primaercheckout steht dort ``ACADEMICAI_MAX_TOOLS=256``. Ein Test, der eine
+#: Grenze prueft, nennt sie selbst.
+PINNED_MAX_TOOLS = 64
+
+
+@pytest.fixture()
+def pinned_limits(monkeypatch):
+    """Setzt die Teilmenge-Grenzen fuer die Dauer eines Tests auf die Testwerte."""
+    from academicai import config
+
+    for module in (config, server):
+        monkeypatch.setattr(module, "MAX_TOOLS", PINNED_MAX_TOOLS, raising=False)
+        monkeypatch.setattr(module, "MAX_TOOL_SCHEMA_CHARS", 100_000, raising=False)
+    monkeypatch.setitem(
+        config._default_settings.__dict__, "MAX_TOOLS", PINNED_MAX_TOOLS
+    )
+    monkeypatch.setitem(
+        config._default_settings.__dict__, "MAX_TOOL_SCHEMA_CHARS", 100_000
+    )
+
+
 @pytest.mark.parametrize("route", ["chat", "responses"])
 def test_an_oversized_tool_choice_subset_is_rejected_before_any_upstream_call(
-    client, upstream, route
+    client, upstream, route, pinned_limits
 ):
     """
     Review MAJOR-1 on the real route: the guard answers, the model is never called.

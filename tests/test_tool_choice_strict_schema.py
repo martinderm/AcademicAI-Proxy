@@ -1806,7 +1806,9 @@ def test_j_the_declared_paths_helper_reads_only_direct_keys():
 
 
 @pytest.mark.parametrize("entries", [20, 40])
-def test_j_deeply_nested_parameters_are_interpreted_in_constant_time(entries):
+def test_j_deeply_nested_parameters_are_interpreted_in_constant_time(
+    entries, pinned_limits
+):
     """
     The review's own bodies must be fast, not merely correct.
 
@@ -1835,7 +1837,7 @@ def test_j_deeply_nested_parameters_are_interpreted_in_constant_time(entries):
     )
 
 
-def test_j_the_80_entry_review_body_is_refused_by_the_guard_not_interpreted():
+def test_j_the_80_entry_review_body_is_refused_by_the_guard_not_interpreted(pinned_limits):
     """
     The worst review body (80 entries, 300-deep, 993 KB) is refused up front.
 
@@ -1950,8 +1952,50 @@ def test_j_the_node_budget_is_enforced_with_a_path():
     )
 
 
+#: Die Grenze, gegen die die Tests unten pruefen. Sie wird **gesetzt**, nicht
+#: geerbt: die Suite lief im Primaercheckout rot, weil dort `.env`
+#: ``ACADEMICAI_MAX_TOOLS=256`` setzt und diese Tests stillschweigend 64 annahmen.
+#: Ein Test, der eine Grenze prueft, nennt sie selbst.
+PINNED_MAX_TOOLS = 64
+
+
+@pytest.fixture()
+def pinned_limits(monkeypatch):
+    """
+    Setzt die Teilmenge-Grenzen fuer die Dauer eines Tests auf die Testwerte.
+
+    Notwendig, weil die Suite die ``.env`` ihrer Umgebung sieht: im
+    Primaercheckout steht dort ``ACADEMICAI_MAX_TOOLS=256``, und ein Test, der
+    gegen 64 prueft, waere dort falsch-rot. Wer eine Grenze prueft, setzt sie.
+
+    Zwei Stellen, weil ``request_guards._get_limit`` **zuerst** ``server`` liest
+    und erst danach ``academicai.config``. Nur ``config`` zu patchen liess die
+    Tests im Primaercheckout weiter rot -- nachgemessen, nicht vermutet.
+    """
+    import sys
+
+    from academicai import config
+
+    server_mod = sys.modules.get("server")
+    for module in (config, server_mod):
+        if module is None:
+            continue
+        monkeypatch.setattr(module, "MAX_TOOLS", PINNED_MAX_TOOLS, raising=False)
+        monkeypatch.setattr(
+            module, "MAX_TOOL_SCHEMA_CHARS", 100_000, raising=False
+        )
+    monkeypatch.setitem(
+        config._default_settings.__dict__, "MAX_TOOLS", PINNED_MAX_TOOLS
+    )
+    monkeypatch.setitem(
+        config._default_settings.__dict__, "MAX_TOOL_SCHEMA_CHARS", 100_000
+    )
+
+
 @pytest.mark.parametrize("entries", [65, 80])
-def test_j_the_request_guard_rejects_an_oversized_subset_before_interpretation(entries):
+def test_j_the_request_guard_rejects_an_oversized_subset_before_interpretation(
+    entries, pinned_limits
+):
     """
     The subset entries get the same ceiling as `tools`, and it fires first.
 
@@ -2053,6 +2097,59 @@ def test_j_the_size_limit_is_inclusive_at_its_exact_boundary():
     )
 
 
+def test_j_the_guard_respects_the_configured_limit_rather_than_a_hardcoded_one():
+    """
+    Exactly one test reads the **configured** limit instead of pinning it.
+
+    Every other limit test pins ``64``, because a test that checks a boundary must
+    set its own precondition. That leaves one gap: nothing would notice if the guard
+    stopped honouring configuration and always used a constant. This test closes it
+    by setting the limit explicitly and checking that the guard follows.
+
+    It does not read the ambient ``.env``: it *sets* the value, so it is stable
+    everywhere. What it proves is the wiring -- configured limit in, same limit
+    enforced -- which is the property the pinned tests deliberately do not cover.
+    """
+    from fastapi import HTTPException
+
+    from academicai import config
+    from academicai.request_guards import validate_chat_request_body
+
+    configured = 256
+    original = config.MAX_TOOLS
+    server_mod = __import__("sys").modules.get("server")
+    server_original = getattr(server_mod, "MAX_TOOLS", None)
+
+    def body(entries: int) -> dict:
+        return {
+            "model": "gpt-5-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [],
+            "tool_choice": _subset_body(entries, depth=2),
+        }
+
+    try:
+        config.MAX_TOOLS = configured
+        if server_mod is not None:
+            server_mod.MAX_TOOLS = configured
+
+        # 65 entries are legal under a configured limit of 256 ...
+        validate_chat_request_body(body(65))
+
+        # ... and 257 are not. Same guard, same code path, different limit.
+        with pytest.raises(HTTPException) as raised:
+            validate_chat_request_body(body(257))
+        assert raised.value.status_code == 413, raised.value.status_code
+        detail = str(raised.value.detail)
+        assert str(configured) in detail, (
+            f"the rejection does not name the configured limit {configured}: {detail}"
+        )
+    finally:
+        config.MAX_TOOLS = original
+        if server_mod is not None and server_original is not None:
+            server_mod.MAX_TOOLS = server_original
+
+
 def test_j_the_request_guard_still_accepts_a_legal_subset():
     """Non-vacuity: the new guard must not reject a normal subset."""
     from academicai.request_guards import validate_chat_request_body
@@ -2121,7 +2218,7 @@ def _posted_tool_choice(client, headers, route: str, choice: dict):
 
 
 @pytest.mark.parametrize("route", ["chat", "responses"])
-def test_k_an_oversized_subset_is_413_on_both_routes(route, guarded_client):
+def test_k_an_oversized_subset_is_413_on_both_routes(route, guarded_client, pinned_limits):
     """
     65 entries must be refused by the guard, on both routes, before any upstream call.
 
@@ -2192,7 +2289,7 @@ def test_k_an_oversized_entry_is_413_on_both_routes(route, guarded_client):
 
 
 @pytest.mark.parametrize("route", ["chat", "responses"])
-def test_k_exactly_the_limit_is_still_accepted(route, guarded_client):
+def test_k_exactly_the_limit_is_still_accepted(route, guarded_client, pinned_limits):
     """
     The size bound is inclusive: 64 entries are **not** a size violation.
 
@@ -2258,7 +2355,7 @@ def test_k_a_legal_request_really_reaches_the_stubbed_seam(route, guarded_client
     )
 
 
-def test_k_the_flat_subset_is_bounded_too(guarded_client):
+def test_k_the_flat_subset_is_bounded_too(guarded_client, pinned_limits):
     """The flat form (`tool_choice.tools`) gets the same bound as the nested one."""
     client, headers, attempted = guarded_client
     choice = {
