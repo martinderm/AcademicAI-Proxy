@@ -593,7 +593,9 @@ Das Modul [`academicai/responses.py`](../../academicai/responses.py) kapselt die
 - Erzeugt ein nicht-streamendes Responses-API-JSON-Objekt:
   - `id`: Eindeutige ID mit Präfix `resp_...`.
   - `object`: `"response"`.
-  - `status`: `"completed"`.
+  - `status`: `"completed"` bei normalem Abschluss, `"incomplete"` wenn der Upstream abgeschnitten hat. Zuordnung: `length` → `incomplete` mit `incomplete_details.reason = "max_output_tokens"`, `content_filter` → `incomplete` mit Grund `content_filter`; alles andere → `completed`.
+  - `incomplete_details`: `null` bei `completed`, sonst `{"reason": "…"}`.
+  - Items (`message`, `function_call`) tragen `status: "completed"` nur, wenn die Antwort vollständig ist; in einer abgeschnittenen Antwort sind sie `"incomplete"`.
   - `output`: Liste von Output-Items:
     - Textantwort: `[{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "..."}]}]`
     - Tool-Calls: `[{"type": "function_call", "call_id": "...", "name": "...", "arguments": "..."}]`
@@ -606,7 +608,7 @@ Das Modul [`academicai/responses.py`](../../academicai/responses.py) kapselt die
   3. Pro Output-Item:
      - Text: `response.output_item.added` (`type: "message"`), `response.content_part.added`, gefolgt von `response.text.delta`-Events pro Token-Chunk, und `response.output_item.done`.
      - Tool-Call: `response.output_item.added` (`type: "function_call"`), `response.function_call_arguments.delta`-Events mit JSON-Argumenten, und `response.output_item.done`.
-  4. `response.completed` (finaler Response-Envelope mit `usage` und `status: "completed"`).
+  4. `response.completed` (finaler Response-Envelope mit `usage`). Der `status` darin folgt derselben Zuordnung wie im nicht-streamenden Pfad: `"completed"` oder `"incomplete"` mit `incomplete_details`. **Abweichung zum OpenAI-Wire-Format, bewusst:** ein abgeschnittener Stream endet weiterhin mit dem Event-Typ `response.completed`, nicht mit `response.incomplete` — der Status im Payload sagt die Wahrheit, der Event-Typ bleibt kompatibel.
 
 ### Token-Usage & Rust-Deserializer-Kompatibilität (`_normalize_responses_usage`)
 - Die OpenAI Codex CLI (Rust-basiert) verlangt im `usage`-Objekt von `response.completed` strikt die Schlüssel `input_tokens` und `output_tokens`.

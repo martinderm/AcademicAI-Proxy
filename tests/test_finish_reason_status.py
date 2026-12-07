@@ -125,3 +125,175 @@ def test_a_the_default_keeps_the_previous_behaviour():
         usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
     )
     assert out["status"] == "completed"
+
+
+# ---------------------------------------------------------------------------
+# Route wiring (review round 1, F2): removing `finish_reason` in app.py used to
+# survive, because nothing drove the real route with a truncated result.
+# ---------------------------------------------------------------------------
+
+from fastapi.testclient import TestClient  # noqa: E402
+from unittest.mock import MagicMock  # noqa: E402
+
+
+def _route_completion(finish_reason: str):
+    """A CompletionResponse whose finish_reason is what the route must pass on."""
+    from academicai.provider import Choice, CompletionResponse, Message, Usage
+
+    return CompletionResponse(
+        id="comp_test",
+        object="chat.completion",
+        created=1726000000,
+        model="gpt-4o",
+        choices=[
+            Choice(
+                index=0,
+                message=Message(role="assistant", content="truncated…"),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage=Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+    )
+
+
+@pytest.fixture()
+def route_client(monkeypatch):
+    import server
+
+    mock_academicai = MagicMock()
+    monkeypatch.setattr(server, "academicai", mock_academicai)
+    monkeypatch.setattr(server, "_build_cost_headers", lambda cache=None: {})
+    monkeypatch.setattr(server, "ENABLE_LOCAL_COST_TRACKING", False)
+    monkeypatch.setattr(server, "_enforce_chat_rate_limit", lambda *a, **k: None)
+    client = TestClient(server.app)
+    headers = {"Authorization": f"Bearer {server.API_KEY}"}
+    return client, headers, mock_academicai
+
+
+def test_f2_the_route_reports_incomplete_for_a_truncated_non_streaming_result(
+    route_client,
+):
+    """Drives the real /v1/responses; a dropped kwarg in app.py fails this."""
+    client, headers, mock = route_client
+    mock.completion.return_value = _route_completion("length")
+
+    r = client.post(
+        "/v1/responses", headers=headers, json={"model": "gpt-4o", "input": "hi"}
+    )
+    assert r.status_code == 200, r.text[:200]
+    body = r.json()
+    assert body["status"] == "incomplete", body["status"]
+    assert body["incomplete_details"] == {"reason": "max_output_tokens"}, body[
+        "incomplete_details"
+    ]
+
+
+def test_f2_the_route_reports_incomplete_for_a_truncated_stream(route_client):
+    """The streaming route must derive the same status from the same result."""
+    import json
+
+    client, headers, mock = route_client
+    mock.completion.return_value = _route_completion("length")
+
+    r = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"model": "gpt-4o", "input": "hi", "stream": True},
+    )
+    assert r.status_code == 200, r.text[:200]
+    events = []
+    for line in r.text.splitlines():
+        if line.startswith("data:"):
+            raw = line[5:].strip()
+            if raw:
+                events.append(json.loads(raw))
+    final = [e for e in events if e.get("type") == "response.completed"]
+    assert final, [e.get("type") for e in events]
+    assert final[0]["response"]["status"] == "incomplete", final[0]["response"]["status"]
+    assert final[0]["response"]["incomplete_details"] == {
+        "reason": "max_output_tokens"
+    }, final[0]["response"]["incomplete_details"]
+
+
+def test_f2_the_route_stays_completed_for_a_normal_finish(route_client):
+    """Non-vacuity: the control through the same route."""
+    client, headers, mock = route_client
+    mock.completion.return_value = _route_completion("stop")
+
+    r = client.post(
+        "/v1/responses", headers=headers, json={"model": "gpt-4o", "input": "hi"}
+    )
+    assert r.status_code == 200, r.text[:200]
+    assert r.json()["status"] == "completed"
+
+
+# ---------------------------------------------------------------------------
+# Edge cases (review round 1, F4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw", ["LENGTH", " length ", "Length"])
+def test_f4_case_and_whitespace_are_normalised(raw):
+    """The upstream finishReason passes through unnormalised, so case can drift."""
+    out = _output(raw)
+    assert out["status"] == "incomplete", raw
+    assert out["incomplete_details"] == {"reason": "max_output_tokens"}, raw
+
+
+@pytest.mark.parametrize("raw", ["content_filtered", "max_tokens", "stop", "tool_calls"])
+def test_f4_unknown_values_fail_open_to_completed(raw):
+    """An unrecognised reason must not invent a truncation."""
+    out = _output(raw)
+    assert out["status"] == "completed", raw
+    assert out["incomplete_details"] is None, raw
+
+
+def test_f4_the_default_also_leaves_incomplete_details_empty():
+    """The earlier default test checked status only; the new key must be null too."""
+    out = responses_module.build_responses_output(
+        completion_id="resp_x",
+        created_ts=1,
+        model="gpt-4o",
+        content="ok",
+        tool_calls_data=[],
+        usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    )
+    assert out["status"] == "completed"
+    assert out["incomplete_details"] is None, out["incomplete_details"]
+
+
+def test_f4_content_filter_over_sse():
+    events = _sse("content_filter")
+    final = [e for e in events if e.get("type") == "response.completed"][0]
+    assert final["response"]["status"] == "incomplete"
+    assert final["response"]["incomplete_details"] == {"reason": "content_filter"}
+
+
+def test_f4_a_truncated_function_call_item_is_incomplete():
+    """`length` with tool calls: the function_call item must not say completed."""
+    calls = [{"id": "call_a", "name": "lookup", "arguments": "{}"}]
+    out = responses_module.build_responses_output(
+        completion_id="resp_x",
+        created_ts=1,
+        model="gpt-4o",
+        content="",
+        tool_calls_data=calls,
+        usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        finish_reason="length",
+    )
+    assert out["output"][0]["type"] == "function_call"
+    assert out["output"][0]["status"] == "incomplete", out["output"][0]["status"]
+
+
+def test_f4_a_normal_function_call_item_stays_completed():
+    calls = [{"id": "call_a", "name": "lookup", "arguments": "{}"}]
+    out = responses_module.build_responses_output(
+        completion_id="resp_x",
+        created_ts=1,
+        model="gpt-4o",
+        content="",
+        tool_calls_data=calls,
+        usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        finish_reason="tool_calls",
+    )
+    assert out["output"][0]["status"] == "completed", out["output"][0]["status"]
