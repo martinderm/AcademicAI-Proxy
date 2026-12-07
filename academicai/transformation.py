@@ -84,7 +84,14 @@ def _normalize_messages(messages: list) -> list:
                     fn = tc.get("function", {})
                     tc_name = fn.get("name", "?")
                     tc_args = fn.get("arguments", "{}")
-                    call_lines.append(f"[Tool call: {tc_name}({tc_args})]")
+                    # Spec T2 (Zuschnitt C): die call_id gehört in den Marker.
+                    # Ohne sie sind zwei gleichnamige Aufrufe mit verschiedenen
+                    # Argumenten nicht zuordenbar, sobald die Ergebnisse in
+                    # umgekehrter Reihenfolge zurückkommen. Rein additiv: eine
+                    # Angabe mehr in derselben Zeile, kein Feld geändert.
+                    tc_id = str(tc.get("id") or "").strip()
+                    id_part = f' id="{tc_id}"' if tc_id else ""
+                    call_lines.append(f"[Tool call{id_part}: {tc_name}({tc_args})]")
                 calls_text = "\n".join(call_lines)
                 combined = (content + "\n" + calls_text) if content else calls_text
                 normalized.append({"role": "assistant", "content": combined})
