@@ -149,7 +149,8 @@ def build_request_body(model: str, messages: list, optional_params: dict) -> dic
     messages                  → messages  (system-messages werden gemergt)
     temperature               → temperature
     max_tokens                → maxTokens
-    max_completion_tokens     → maxCompletionTokens
+    max_completion_tokens     → maxTokens  (übersetzt; der Upstream akzeptiert
+                                maxCompletionTokens bei keiner Familie)
     frequency_penalty         → frequencyPenalty
     presence_penalty          → presencePenalty
     stop                      → stop  (Mistral only, wird trotzdem durchgereicht)
@@ -163,11 +164,10 @@ def build_request_body(model: str, messages: list, optional_params: dict) -> dic
         "messages": _normalize_messages(messages),
     }
 
-    # Einfache 1:1 Felder
+    # Einfache 1:1 Felder. Die beiden Limit-Schluessel stehen bewusst NICHT hier:
+    # sie werden unten ueber academicai/token_limits.py entschieden.
     scalar_mapping = {
         "temperature": "temperature",
-        "max_tokens": "maxTokens",
-        "max_completion_tokens": "maxCompletionTokens",
         "frequency_penalty": "frequencyPenalty",
         "presence_penalty": "presencePenalty",
         "stop": "stop",
@@ -182,23 +182,34 @@ def build_request_body(model: str, messages: list, optional_params: dict) -> dic
         or model.startswith("o3")
         or model.startswith("o4")
     )
-    has_token_limit_bug = (
-        model.startswith("gpt-5")
-        or model.startswith("sonar-")
-        or model.startswith("gemini-")
-        or model.startswith("o3")
-        or model == "o3"
-    )
+
+    from .token_limits import resolve_limit
+
+    # T4b: Das Limit entscheidet EINE Stelle (academicai/token_limits.py), nicht
+    # diese Schleife. Der Upstream akzeptiert nur `maxTokens`; der moderne Name
+    # `max_completion_tokens` wird dorthin uebersetzt, und Familien ohne
+    # funktionierendes Feld bekommen gar keines.
+    limit_plan = resolve_limit(model, optional_params)
+    if limit_plan.rejection is not None:
+        # Auch der direkte Pfad (academicai.completion ohne Route) darf ein Limit
+        # nicht still verwerfen: dieselbe Ablehnung wie in der Pipeline.
+        from .errors import BadRequestError
+
+        raise BadRequestError(
+            limit_plan.rejection["message"],
+            error_code=limit_plan.rejection["code"],
+            param=limit_plan.rejection["param"],
+        )
 
     for openai_key, academicai_key in scalar_mapping.items():
         if openai_key in optional_params and optional_params[openai_key] is not None:
             # Strip parameters not supported by non-OpenAI models
             if not is_openai_model and openai_key in ("frequency_penalty", "presence_penalty"):
                 continue
-            # Strip token limit parameters for models that fail when they are present
-            if has_token_limit_bug and openai_key in ("max_tokens", "max_completion_tokens"):
-                continue
             body[academicai_key] = optional_params[openai_key]
+
+    if limit_plan.forwarded_value is not None:
+        body["maxTokens"] = limit_plan.forwarded_value
 
     # response_format → responseFormat (AcademicAI backend validation only allows this field for OpenAI models)
     if "response_format" in optional_params and optional_params["response_format"] is not None:

@@ -33,6 +33,29 @@ Responses-API-Payload von OpenAI Codex:
 - **`stream`** `(bool, default: False)`: SSE-Streaming aktivieren (`text/event-stream`).
 - **`temperature`**, **`max_output_tokens`** `(optional)`: Generierungsparameter.
 
+### Tokenlimit-Vertrag (T4b)
+
+`max_output_tokens` (Responses) und `max_tokens`/`max_completion_tokens` (Chat) laufen
+durch **eine** Entscheidung ([`academicai/token_limits.py`](../../academicai/token_limits.py)),
+die vom gemessenen Upstream-Verhalten abgeleitet ist:
+
+| Familie | Verhalten | Was der Client sieht |
+| :--- | :--- | :--- |
+| `gpt-4*`, Mistral, `claude-*` | Feld wird als `maxTokens` gesendet | normales Limit |
+| `max_completion_tokens` (modern) | auf `maxTokens` **übersetzt** | normales Limit; der Upstream akzeptiert `maxCompletionTokens` nirgends |
+| `gpt-5*` | Feld wird **nicht** gesendet (jedes Limitfeld gibt upstream 500) | `200`, Header `x-academicai-limit-ignored: <paramname>`, strukturierte Warnzeile im Log |
+| `claude-opus-4-6` unter `max_tokens 41` | **400 vor dem Upstream** (`max_tokens_below_minimum`) | lesbare Meldung mit der Untergrenze |
+| `sonar-*`, `gemini-*`, `o3` | Feld entfällt (Modell selbst wird upstream abgelehnt) | unverändert |
+
+**Kürzung trotz `finish=stop`:** `claude-opus-4-6` und `gpt-6.1-sol` kürzen nachweislich
+(`output_tokens == limit` exakt) und melden dennoch `stop`. Erkannt wird das nur unter
+drei Bedingungen zugleich: der Client hat ein Limit gesetzt, das Feld wurde gesendet,
+und die Ausgabe landet **exakt** auf dem Limit. Dann meldet der Proxy `finish_reason:
+length` bzw. `status: incomplete`. Grenze: ein Modell, das zufällig genau auf dem Limit
+landet, gilt dann fälschlich als gekürzt — dieser Fehler ist harmloser als
+„abgeschnitten, aber completed". Ohne Client-Limit findet keine Erkennung statt.
+
+
 ### `GET /v1/models`
 Liefert verfügbare Modelle als OpenAI ModelList (direkt aus dem lokalen 24h `ModelCatalog` ohne Upstream-Netzwerklatenz):
 ```json
@@ -593,7 +616,7 @@ Das Modul [`academicai/responses.py`](../../academicai/responses.py) kapselt die
 - Erzeugt ein nicht-streamendes Responses-API-JSON-Objekt:
   - `id`: Eindeutige ID mit Präfix `resp_...`.
   - `object`: `"response"`.
-  - `status`: `"completed"` bei normalem Abschluss, `"incomplete"` wenn der Upstream abgeschnitten hat. Zuordnung: `length` → `incomplete` mit `incomplete_details.reason = "max_output_tokens"`, `content_filter` → `incomplete` mit Grund `content_filter`; alles andere → `completed`.
+  - `status`: `"completed"` bei normalem Abschluss, `"incomplete"` wenn abgeschnitten wurde. Zuordnung: `length` → `incomplete` mit `incomplete_details.reason = "max_output_tokens"`, `content_filter` → `incomplete` mit Grund `content_filter`; alles andere → `completed`. Ein `length` kann auch aus dem Tokenlimit-Vertrag abgeleitet sein (siehe §Tokenlimit-Vertrag): meldet der Upstream `stop`, obwohl die Ausgabe exakt auf dem gesetzten Limit landet, gilt die Antwort als abgeschnitten.
   - `incomplete_details`: `null` bei `completed`, sonst `{"reason": "…"}`.
   - Items (`message`, `function_call`) tragen `status: "completed"` nur, wenn die Antwort vollständig ist; in einer abgeschnittenen Antwort sind sie `"incomplete"`.
   - `output`: Liste von Output-Items:

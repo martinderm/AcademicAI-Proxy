@@ -59,7 +59,7 @@ from academicai.cost_monitoring import (
     get_cost_cache_with_lazy_refresh,
     get_cost_status_payload,
 )
-from academicai.errors import AcademicAIError
+from academicai.errors import AcademicAIError, BadRequestError
 from academicai.humanization import (
     is_human_readable_target,
     last_user_text,
@@ -71,6 +71,11 @@ from academicai.request_guards import (
     validate_chat_request_body,
     validate_request_json_size,
     validate_responses_request_body,
+)
+from academicai.token_limits import (
+    LIMIT_IGNORED_HEADER,
+    reportable_limit_param,
+    resolve_limit,
 )
 from academicai.responses import (
     build_responses_output,
@@ -466,8 +471,10 @@ CanonicalResult = namedtuple(
         "finish_reason",
         "usage",
         "tool_calls_data",
+        "limit_plan",
     ],
 )
+CanonicalResult.__new__.__defaults__ = (None,)
 
 
 async def _execute_completion_pipeline(
@@ -478,6 +485,7 @@ async def _execute_completion_pipeline(
     optional_params: Optional[dict[str, Any]] = None,
     stream: bool = False,
     parallel_tool_calls: Optional[bool] = None,
+    limit_param: Optional[str] = None,
 ) -> CanonicalResult:
     """
     Kanonische Completion-Pipeline für Chat-Completions und Responses API:
@@ -545,6 +553,37 @@ async def _execute_completion_pipeline(
 
     optional = dict(optional_params or {})
 
+    # T4b: eine Entscheidung ueber das Tokenlimit, vor jedem Upstream-Aufruf.
+    # Ein Wert unterhalb der gemessenen Upstream-Grenze wird hier abgelehnt, mit
+    # einem Grund, statt als 500 aus dem Upstream zurueckzukommen.
+    limit_plan = resolve_limit(model, optional, client_param=limit_param)
+    if limit_plan.rejection is not None:
+        rejection = limit_plan.rejection
+        log.warning(
+            f"token limit rejected: model={model} param={rejection['param']} "
+            f"value={limit_plan.value} code={rejection['code']}"
+        )
+        raise BadRequestError(
+            rejection["message"],
+            error_code=rejection["code"],
+            param=rejection["param"],
+        )
+    if limit_plan.ignored:
+        # Nicht still: eine strukturierte Log-Zeile nennt Modell und Parameternamen.
+        log.warning(
+            "token limit ignored: "
+            + json.dumps(
+                {
+                    "event": "token_limit_ignored",
+                    "model": model,
+                    "param": limit_plan.param,
+                    "value": limit_plan.value,
+                    "reason": "upstream_rejects_any_token_limit",
+                },
+                ensure_ascii=False,
+            )
+        )
+
     # Sinnvolle Proxy-Defaults (nur falls Client nichts gesetzt hat)
     if has_tools:
         optional.setdefault("temperature", _get_setting("DEFAULT_TOOL_TEMPERATURE", DEFAULT_TOOL_TEMPERATURE))
@@ -586,6 +625,32 @@ async def _execute_completion_pipeline(
         "completion_tokens": response.usage.completion_tokens,
         "total_tokens": response.usage.total_tokens,
     }
+
+    # T4b: manche Familien kuerzen und melden trotzdem "stop" (gemessen:
+    # claude-opus-4-6, gpt-6.1-sol). Erkennen darf man das nur unter einer engen
+    # Bedingung: der Client hat ein Limit gesetzt, das Feld wurde gesendet, und
+    # die Ausgabe landet exakt auf dem Limit. Ein Modell, das zufaellig genau auf
+    # dem Limit landet, wird dann faelschlich als gekuerzt gemeldet — dieser
+    # Fehler ist harmloser als "abgeschnitten, aber completed".
+    if (
+        finish_reason == "stop"
+        and limit_plan.forwarded_value is not None
+        and usage["completion_tokens"] == limit_plan.forwarded_value
+    ):
+        log.warning(
+            "token limit reached with finish=stop: "
+            + json.dumps(
+                {
+                    "event": "truncation_inferred",
+                    "model": model,
+                    "param": limit_plan.param,
+                    "limit": limit_plan.forwarded_value,
+                    "completion_tokens": usage["completion_tokens"],
+                },
+                ensure_ascii=False,
+            )
+        )
+        finish_reason = "length"
 
     # JSON-Mode Response verarbeiten (nur wenn Tools im Request waren)
     tool_calls_data = []
@@ -673,6 +738,7 @@ async def _execute_completion_pipeline(
         finish_reason=finish_reason,
         usage=usage,
         tool_calls_data=tool_calls_data,
+        limit_plan=limit_plan,
     )
 
 
@@ -748,12 +814,17 @@ async def chat_completions(request: Request, key: str = Depends(verify_key)):
             optional_params=optional,
             stream=want_stream,
             parallel_tool_calls=parallel_tool_calls,
+            limit_param=reportable_limit_param(body, "chat"),
         )
     except (HTTPException, AcademicAIError):
         raise
     except Exception as e:
         log.error(f"completion failed: model={model} error={e}")
         raise HTTPException(status_code=502, detail=str(e))
+
+    # T4b: ein ignoriertes Limit ist am Response sichtbar, nicht still.
+    if result.limit_plan is not None and result.limit_plan.ignored:
+        response_headers[LIMIT_IGNORED_HEADER] = result.limit_plan.param
 
     # Lokale Kostenberechnung & Header
     enable_local_cost = bool(_get_setting("ENABLE_LOCAL_COST_TRACKING", ENABLE_LOCAL_COST_TRACKING))
@@ -888,12 +959,17 @@ async def responses(request: Request, key: str = Depends(verify_key)):
             optional_params=optional,
             stream=want_stream,
             parallel_tool_calls=parallel_tool_calls,
+            limit_param=reportable_limit_param(body, "responses"),
         )
     except (HTTPException, AcademicAIError):
         raise
     except Exception as e:
         log.error(f"Responses completion failed: model={model} error={e}")
         raise HTTPException(status_code=502, detail=str(e))
+
+    # T4b: ein ignoriertes Limit ist am Response sichtbar, nicht still.
+    if result.limit_plan is not None and result.limit_plan.ignored:
+        response_headers[LIMIT_IGNORED_HEADER] = result.limit_plan.param
 
     # Lokale Kostenberechnung & Header
     enable_local_cost = bool(_get_setting("ENABLE_LOCAL_COST_TRACKING", ENABLE_LOCAL_COST_TRACKING))
