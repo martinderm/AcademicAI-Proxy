@@ -119,6 +119,37 @@ def test_requirements_txt_points_at_the_lock():
     assert "requirements.lock" in text
 
 
+def _intent_names() -> list[str]:
+    """Every distribution name declared in requirements.txt, canonicalised."""
+    from packaging.requirements import Requirement
+
+    names: list[str] = []
+    for raw in REQUIREMENTS.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        names.append(_normalise(Requirement(line).name))
+    return names
+
+
+def test_every_intent_requirement_is_pinned():
+    """A declared dependency that never reaches the lock is exactly the drift this
+    workflow claims to catch. Without this test the intent file is never read by
+    anything, and an added range would install from nowhere.
+    """
+    lock = _lock_entries()
+    declared = _intent_names()
+    assert declared, "requirements.txt declares nothing"
+    missing = sorted(name for name in declared if name not in lock)
+    assert not missing, f"declared in requirements.txt but not pinned in the lock: {missing}"
+
+
+def test_the_intent_has_no_duplicate_declaration():
+    declared = _intent_names()
+    duplicates = sorted({name for name in declared if declared.count(name) > 1})
+    assert not duplicates, f"declared twice in requirements.txt: {duplicates}"
+
+
 # ---------------------------------------------------------------------------
 # 3. Der Neuaufbau ist reproduzierbar (ohne Netz, aus dem lokalen Cache)
 # ---------------------------------------------------------------------------
@@ -169,9 +200,21 @@ def test_a_fresh_venv_from_the_lock_resolves_the_same_versions(tmp_path):
             name, version = line.split("==", 1)
             got[_normalise(name)] = version.strip()
 
+    # Set equality in BOTH directions. A one-directional check passes when the fresh
+    # venv pulls in a distribution the lock does not pin (a transitive dependency of
+    # a pinned package would do exactly that), which would make the lock incomplete
+    # without anyone noticing.
+    assert lock, "the lock is empty; a rebuild comparison would be vacuous"
+    expected = {name for name in lock if name != "pip"}
+    actual = set(got) - {"pip"}
+    missing = sorted(expected - actual)
+    unexpected = sorted(actual - expected)
+    assert not missing, f"pinned but absent after the rebuild: {missing}"
+    assert not unexpected, f"present after the rebuild but not pinned: {unexpected}"
+
     drift = {
-        name: (lock[name], got.get(name))
-        for name in lock
-        if name != "pip" and got.get(name) != lock[name]
+        name: (lock[name], got[name])
+        for name in expected
+        if got[name] != lock[name]
     }
     assert not drift, f"a rebuild from the lock drifted: {drift}"
