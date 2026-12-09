@@ -25,19 +25,29 @@ PIN_PATTERN = re.compile(r"^(?P<name>[A-Za-z0-9_.-]+)==(?P<version>[^\s;]+)$")
 def _lock_entries() -> dict[str, str]:
     assert LOCK.is_file(), "requirements.lock is missing"
     entries: dict[str, str] = {}
+    seen_lines: dict[str, str] = {}
     for raw in LOCK.read_text(encoding="utf-8").splitlines():
         line = raw.strip().strip("\\")
         if not line or line.startswith("#"):
             continue
         match = PIN_PATTERN.match(line)
         assert match, f"unpinned or unparseable line in requirements.lock: {raw!r}"
-        name = match.group("name").lower().replace("_", "-")
+        name = _normalise(match.group("name"))
+        # A duplicate silently overwrites the earlier pin, so a contradictory pair
+        # would pass every contract test on the strength of the last line.
+        assert name not in entries, (
+            f"{name} is pinned twice in requirements.lock: "
+            f"{entries.get(name)!r} and {match.group('version')!r}"
+        )
         entries[name] = match.group("version")
+        seen_lines[name] = line
     return entries
 
 
 def _normalise(name: str) -> str:
-    return name.lower().replace("_", "-")
+    from packaging.utils import canonicalize_name
+
+    return canonicalize_name(name).lower()
 
 
 def _installed() -> dict[str, str]:
@@ -119,17 +129,21 @@ def test_requirements_txt_points_at_the_lock():
     assert "requirements.lock" in text
 
 
-def _intent_names() -> list[str]:
-    """Every distribution name declared in requirements.txt, canonicalised."""
+def _intent_requirements():
+    """Every declared requirement, parsed, with its specifier intact."""
     from packaging.requirements import Requirement
 
-    names: list[str] = []
+    parsed = []
     for raw in REQUIREMENTS.read_text(encoding="utf-8").splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line or line.startswith("-"):
             continue
-        names.append(_normalise(Requirement(line).name))
-    return names
+        parsed.append(Requirement(line))
+    return parsed
+
+
+def _intent_names() -> list[str]:
+    return [_normalise(req.name) for req in _intent_requirements()]
 
 
 def test_every_intent_requirement_is_pinned():
@@ -142,6 +156,28 @@ def test_every_intent_requirement_is_pinned():
     assert declared, "requirements.txt declares nothing"
     missing = sorted(name for name in declared if name not in lock)
     assert not missing, f"declared in requirements.txt but not pinned in the lock: {missing}"
+
+
+def test_the_locked_version_satisfies_every_declared_floor():
+    """A raised floor is drift too.
+
+    Checking only the name lets `httpx>=0.27.0` become `httpx>=0.30.0` while the lock
+    still pins 0.29.0 -- the intent would claim a version the lock cannot deliver.
+    """
+    from packaging.version import Version
+
+    lock = _lock_entries()
+    unsatisfied = {}
+    for req in _intent_requirements():
+        name = _normalise(req.name)
+        if name not in lock:
+            continue
+        locked = Version(lock[name])
+        if req.specifier and not req.specifier.contains(locked, prereleases=True):
+            unsatisfied[name] = (str(req.specifier), lock[name])
+    assert not unsatisfied, (
+        "the lock does not satisfy the declared intent: " + repr(unsatisfied)
+    )
 
 
 def test_the_intent_has_no_duplicate_declaration():
