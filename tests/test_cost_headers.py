@@ -74,7 +74,7 @@ def test_chat_completion_includes_cost_headers_from_cache(tmp_path):
         assert "X-AcademicAI-Output-Cost" in r.headers
         assert r.headers.get("X-AcademicAI-Prompt-Tokens") == "1"
         assert r.headers.get("X-AcademicAI-Completion-Tokens") == "1"
-        assert r.headers.get("X-AcademicAI-Cost-Currency") == "EUR"
+        assert r.headers.get("X-AcademicAI-Cost-Currency") == "USD"
         assert r.headers.get("X-AcademicAI-Cost-Estimated") in {"true", "false"}
     finally:
         server.academicai.completion = old_completion
@@ -123,7 +123,7 @@ def test_chat_completion_streaming_includes_local_cost_headers(monkeypatch):
         assert r.headers.get("X-AcademicAI-Prompt-Tokens") == "10"
         assert r.headers.get("X-AcademicAI-Completion-Tokens") == "5"
         assert "X-AcademicAI-Request-Cost" in r.headers
-        assert r.headers.get("X-AcademicAI-Cost-Currency") == "EUR"
+        assert r.headers.get("X-AcademicAI-Cost-Currency") == "USD"
     finally:
         server.academicai.completion = old_completion
 
@@ -168,7 +168,7 @@ def test_responses_api_includes_local_cost_headers(monkeypatch):
         assert r.headers.get("X-AcademicAI-Prompt-Tokens") == "20"
         assert r.headers.get("X-AcademicAI-Completion-Tokens") == "10"
         assert "X-AcademicAI-Request-Cost" in r.headers
-        assert r.headers.get("X-AcademicAI-Cost-Currency") == "EUR"
+        assert r.headers.get("X-AcademicAI-Cost-Currency") == "USD"
     finally:
         server.academicai.completion = old_completion
 

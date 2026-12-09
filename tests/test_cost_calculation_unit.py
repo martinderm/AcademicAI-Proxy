@@ -31,7 +31,7 @@ def test_parse_model_costs_standard():
     assert pricing.output_cost_per_token == Decimal("0.000011")
     assert pricing.per_request_cost == Decimal("0")
     assert pricing.is_tiered is False
-    assert pricing.currency == "EUR"
+    assert pricing.currency == "USD"
     assert len(pricing.raw_costs) == 2
 
 
@@ -365,7 +365,7 @@ def test_model_catalog_get_status(tmp_path):
     assert status["last_refreshed_at"] is None
     assert status["is_stale"] is True
     assert status["ttl_seconds"] == 86400
-    assert status["currency"] == "EUR"
+    assert status["currency"] == "USD"
     assert status["catalog_file"] == str(catalog_file)
 
 
@@ -378,22 +378,23 @@ def test_model_catalog_currency_ssot(tmp_path):
     cat1._last_refreshed_at = datetime.now(timezone.utc)
     cat1._save_to_disk()
 
-    # Verify JSON file has currency defined once at the root level
+    # An explicit constructor currency is honoured and written at the root level.
     raw = json.loads(catalog_file.read_text(encoding="utf-8"))
     assert raw["currency"] == "EUR"
 
-    # Modify currency directly in the JSON file to USD
-    raw["currency"] = "USD"
+    # A stale label in the file must NOT outlive the effective currency. The file is
+    # a cache, not a currency source -- this is the round-1 defect, pinned here.
+    raw["currency"] = "EUR"
     catalog_file.write_text(json.dumps(raw), encoding="utf-8")
 
-    # Reload in a new catalog instance
     cat2 = ModelCatalog(cache_file=catalog_file, ttl_seconds=86400)
-    assert cat2.currency == "USD"
+    assert cat2.currency == "USD", cat2.currency
+    assert cat2.persisted_currency == "EUR"
     pricing = cat2.get_pricing("gpt-4o")
     assert pricing is not None
     assert pricing.currency == "USD"
 
-    # Calculation dynamically picks up the currency from the catalog SSOT
+    # And the calculation follows the effective currency, not the stale label.
     cost = calculate_request_cost("gpt-4o", 100, 50, catalog=cat2)
     assert cost.currency == "USD"
     assert cost.to_headers()["X-AcademicAI-Cost-Currency"] == "USD"

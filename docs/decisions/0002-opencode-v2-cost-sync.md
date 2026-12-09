@@ -1,6 +1,10 @@
 # ADR 0002: opencode-V2-Kostensynchronisation (Config-Sync statt Plugin)
 
 - **Status:** Accepted
+- **Nachtrag 2026-12-09 (Währung):** Die in §Konsequenzen genannte 1:1-Übernahme
+  („Werte sind EUR") ist überholt. Die Zahlen sind **USD-Listenpreise der Quelle
+  `AcademicAI /api/v1/llm/models`**, ohne Umrechnung und ohne Kurs; der
+  Cost-Header meldet `USD`. Siehe T3b.
 - **Datum:** 2026-10-04
 - **Kontext:** AcademicAI-Proxy / opencode-Integration (V2)
 - **Vorgänger:** [ADR 0001](0001-opencode-cost-integration.md) (Plugin-Mechanik, gültig für opencode 1.18.x)

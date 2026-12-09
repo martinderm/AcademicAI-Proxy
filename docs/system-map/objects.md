@@ -263,7 +263,7 @@ Das Modul [`academicai/config.py`](../../academicai/config.py) ist die zentrale 
 | `MODEL_CATALOG_TTL_SECONDS` | `ACADEMICAI_MODEL_CATALOG_TTL_SECONDS` | `int` | `86400` | Gültigkeitsdauer des Modellkatalogs in Sekunden (24h) |
 | `LOCAL_COST_CACHE_FILE` | `ACADEMICAI_LOCAL_COST_CACHE_FILE` | `str` | `"data/local_cost_cache.json"` | Pfad zur persistenten Aggregationsdatei |
 | `LOCAL_COST_HISTORY_LIMIT` | `ACADEMICAI_LOCAL_COST_HISTORY_LIMIT` | `int` | `500` | Maximale Einträge im Ringpuffer der Request-Historie |
-| `COST_CURRENCY` | `ACADEMICAI_COST_CURRENCY` | `str` | `"EUR"` | Währung für lokale Abrechnung & Response-Header |
+| `COST_CURRENCY` | `ACADEMICAI_COST_CURRENCY` | `str` | `"USD"` | Währung für lokale Abrechnung & Response-Header |
 | `MAX_MESSAGES` | `ACADEMICAI_MAX_MESSAGES` | `int` | `200` | Maximal zulässige Anzahl an Chat-Nachrichten pro Request (Schutzgrenze 413) |
 | `MAX_TOOLS` | `ACADEMICAI_MAX_TOOLS` | `int` | `64` | Maximal übermittelte Tool-Definitionen (Schutzgrenze 413) |
 | `MAX_MESSAGE_TEXT_CHARS` | `ACADEMICAI_MAX_MESSAGE_TEXT_CHARS` | `int` | `500000` | Max. Zeichenlänge pro Einzelnachricht (Text/Prompt-Payload; Schutzgrenze 413) |
@@ -389,7 +389,7 @@ Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigke
   - `X-AcademicAI-Output-Cost`: Berechnete Completion-Token-Kosten.
   - `X-AcademicAI-Prompt-Tokens`: Tatsächliche Prompt-Tokens.
   - `X-AcademicAI-Completion-Tokens`: Tatsächliche Completion-Tokens.
-  - `X-AcademicAI-Cost-Currency`: Währung (`"EUR"`).
+  - `X-AcademicAI-Cost-Currency`: Währung (`"USD"`).
   - `X-AcademicAI-Cost-Estimated`: `"true"` bei gestaffelten oder fehlenden Modellpreisen, sonst `"false"`.
 
 ### opencode-kompatible Kostenzuordnung (`build_opencode_cost_map`)
@@ -406,13 +406,13 @@ Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigke
   - Löst den Katalog dynamisch auf (`_get_model_catalog` / `get_model_catalog`), damit Tests den Katalog monkeypatchen können, und liefert:
     ```json
     {
-      "currency": "EUR",
+      "currency": "USD",
       "models": {
-        "gpt-4o": { "input": 1.4, "output": 4.4 },
+        "gpt-4o": { "input": 2.75, "output": 11.0 },
         "gemini-2.5-pro": {
-          "input": 1.4,
-          "output": 4.4,
-          "context_over_200k": { "input": 2.8, "output": 8.8 }
+          "input": 1.25,
+          "output": 5.0,
+          "context_over_200k": { "input": 2.5, "output": 10.0 }
         }
       }
     }
@@ -654,7 +654,7 @@ Das Root-Skript [`test_models_connectivity.py`](../../test_models_connectivity.p
   - Erkennt sowohl OpenAI-kompatible Fehler (`{"error": {"message": ...}}`) als auch tief geschachtelte AcademicAI-Fehler (`{"meta": {"error": {"message": ...}}}`).
   - Verhindert das irreführende Maskieren von Kontingentfehlern als `"Backend 500"`; zeigt stattdessen z.B. `[FAIL] HTTP 429: AcademicAI Cost Limit Reached: API Client Error: Cost limit reached`.
 - **Modell-Listing (`--list` / `-l`):**
-  - Zeigt alle verfügbaren Modelle tabellarisch mit Kontextgröße, maximalem Token-Limit und normalisierten Preisen in `€/1M` an, ohne Test-Prompts abzufeuern.
+  - Zeigt alle verfügbaren Modelle tabellarisch mit Kontextgröße, maximalem Token-Limit und normalisierten Preisen in `USD/1M` an, ohne Test-Prompts abzufeuern.
 - **Selektives Filtern (`--model <name>` / `-m <name>`):**
   - Ermöglicht gezieltes Testen einzelner Modelle oder Modell-Familien (z.B. `-m gpt-5-mini` oder `-m claude`).
 

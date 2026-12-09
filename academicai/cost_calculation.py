@@ -29,6 +29,18 @@ import academicai.config as config
 
 log = logging.getLogger("academicai-proxy")
 
+#: Die Zahlen im Katalog sind Listenpreise der Quelle in US-Dollar. Kein Kurs,
+#: keine Umrechnung — nur das Etikett, das die Zahl von Anfang an trug. Der Wert
+#: steht EINMAL, in ``academicai.config.Settings``; hier gibt es keinen zweiten.
+
+#: Die Einheit des gespeicherten Preises. Die Quelle quotiert pro 1 000 Tokens;
+#: ``parse_model_costs`` teilt genau einmal durch 1000, der Katalog hält pro Token.
+#: Es gibt genau EINE Einheit, die der Katalog ehrlich beschreiben kann: alles
+#: andere wird als Annahme markiert, nicht übernommen — eine deklarierte, aber
+#: nicht umgerechnete Einheit wäre eine 1000-fache Fehlbeschriftung.
+COST_UNIT_PER_TOKEN = "per_token"
+COST_UNITS = (COST_UNIT_PER_TOKEN,)
+
 
 def _get_setting(name: str, explicit_value: Optional[Any] = None) -> Any:
     if explicit_value is not None:
@@ -335,6 +347,7 @@ class ModelCatalog:
         cache_file: Optional[Union[str, Path]] = None,
         ttl_seconds: Optional[int] = None,
         currency: Optional[str] = None,
+        cost_unit: Optional[str] = None,
     ):
         self._lock = threading.RLock()
         self._pricing_map: dict[str, ModelPricing] = {}
@@ -343,6 +356,9 @@ class ModelCatalog:
         self._explicit_file = cache_file
         self._explicit_ttl = ttl_seconds
         self._currency: Optional[str] = currency
+        self._persisted_currency: Optional[str] = None
+        self._cost_unit: Optional[str] = cost_unit
+        self._cost_unit_source: str = "declared" if cost_unit else "default"
 
         self._load_from_disk()
 
@@ -351,12 +367,54 @@ class ModelCatalog:
         with self._lock:
             if self._currency:
                 return self._currency
-            return str(_get_setting("COST_CURRENCY", "EUR"))
+            # Eine Quelle: der konfigurierte Wert (config / .env / server). Der
+            # Default steht in academicai.config.Settings, nicht hier.
+            configured = _get_setting("COST_CURRENCY")
+            if configured:
+                return str(configured)
+            return str(config.Settings.COST_CURRENCY)
 
     @currency.setter
     def currency(self, val: str) -> None:
         with self._lock:
             self._currency = val
+
+    @property
+    def cost_unit(self) -> str:
+        """Die Einheit des gespeicherten Preises (``input_cost_per_token``).
+
+        Die Quelle quotiert pro 1 000 Tokens; der Katalog hält den Wert pro **Token**
+        (``parse_model_costs`` teilt genau einmal durch 1000). ``cost_unit`` sagt
+        genau das, damit ein Leser nicht raten muss.
+        """
+        with self._lock:
+            return self._cost_unit or COST_UNIT_PER_TOKEN
+
+    @cost_unit.setter
+    def cost_unit(self, val: str) -> None:
+        with self._lock:
+            if val not in COST_UNITS:
+                self._cost_unit = COST_UNIT_PER_TOKEN
+                self._cost_unit_source = "assumed_per_token"
+                return
+            self._cost_unit = val
+            self._cost_unit_source = "declared"
+
+    @property
+    def cost_unit_source(self) -> str:
+        """``declared``, ``default`` oder ``assumed_per_token`` — nie still."""
+        with self._lock:
+            return self._cost_unit_source
+
+    @property
+    def persisted_currency(self) -> Optional[str]:
+        """Die Währung, die beim letzten Laden in der Datei stand (Cache-Metadatum).
+
+        Nicht die effektive Währung. Nur zur Diagnose — die Datei darf die
+        konfigurierte Währung nicht überdauern.
+        """
+        with self._lock:
+            return self._persisted_currency
 
     @property
     def cache_file_path(self) -> Path:
@@ -382,8 +440,29 @@ class ModelCatalog:
                 raw = json.loads(p.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
                     return
-                if "currency" in raw and raw["currency"]:
-                    self._currency = str(raw["currency"])
+                # Die Datei ist ein Cache, keine Waehrungsquelle. Ein Katalog aus
+                # einer frueheren Installation kann "EUR" tragen, obwohl die Zahlen
+                # schon immer USD-Listenpreise waren; wuerde er gewinnen, bliebe die
+                # falsche Beschriftung fuer immer. Der konfigurierte Wert gilt.
+                persisted = raw.get("currency")
+                if persisted:
+                    self._persisted_currency = str(persisted)
+                    effective = self.currency
+                    if str(persisted) != effective:
+                        log.warning(
+                            "model catalog currency superseded: stored=%s effective=%s "
+                            "(the stored label is stale metadata, not a conversion)",
+                            persisted,
+                            effective,
+                        )
+                # Ein alter Katalog ohne `cost_unit` ist nicht falsch, aber die
+                # Annahme wird benannt statt still gesetzt.
+                declared_unit = raw.get("cost_unit")
+                if declared_unit is None:
+                    self._cost_unit = COST_UNIT_PER_TOKEN
+                    self._cost_unit_source = "assumed_per_token"
+                else:
+                    self.cost_unit = str(declared_unit)
                 updated_str = raw.get("updated_at")
                 if updated_str:
                     try:
@@ -392,9 +471,16 @@ class ModelCatalog:
                         pass
                 models_dict = raw.get("models")
                 if isinstance(models_dict, dict):
+                    effective = self.currency
                     for k, v in models_dict.items():
                         if isinstance(v, dict):
-                            self._pricing_map[k] = ModelPricing.from_dict(v, default_currency=self._currency)
+                            pricing = ModelPricing.from_dict(v, default_currency=effective)
+                            # Eine im Katalog gespeicherte Waehrung ist ebenfalls
+                            # Cache-Metadaten. Sie darf die effektive Waehrung
+                            # nicht ueberdauern.
+                            if pricing.currency != effective:
+                                pricing.currency = effective
+                            self._pricing_map[k] = pricing
             except Exception as e:
                 log.warning(f"failed to load model catalog from disk: {e}")
 
@@ -410,6 +496,7 @@ class ModelCatalog:
                 "updated_at": self._last_refreshed_at.isoformat() if self._last_refreshed_at else datetime.now(timezone.utc).isoformat(),
                 "ttl_seconds": self.ttl_seconds,
                 "currency": self.currency,
+                "cost_unit": self.cost_unit,
                 "models": {k: v.to_dict() for k, v in self._pricing_map.items()},
             }
 
@@ -587,6 +674,8 @@ class ModelCatalog:
                 "is_stale": self.is_stale(),
                 "ttl_seconds": self.ttl_seconds,
                 "currency": self.currency,
+                "cost_unit": self.cost_unit,
+                "cost_unit_source": self.cost_unit_source,
                 "catalog_file": str(self.cache_file_path),
             }
 
