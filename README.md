@@ -191,7 +191,7 @@ Der Endpunkt `GET /internal/cost-status` liefert:
   - `this_month`: Aggregation für den aktuellen **Wien-Lokalmonat** (impliziter Reset am 1., 00:00 Ortszeit).
   - `by_model`: Aufschlüsselung pro Modell-ID.
   - `by_client`: Aufschlüsselung nach anonymisiertem Client-Hash (`client_<sha256[:8]>`).
-  - `model_catalog`: Status des Modellkatalogs (`models_cached`, `last_refreshed_at`, `is_stale`, `ttl_seconds`, `catalog_file`).
+  - `model_catalog`: Status des Modellkatalogs (`models_cached`, `last_refreshed_at`, `is_stale`, `ttl_seconds`, `currency`, `cost_unit`, `cost_unit_source`, `catalog_file`).
   - `recent_requests`: Ringpuffer der letzten 500 Requests (streng datenschutzkonform: nur Metadaten, keine Prompts, Completions oder API-Keys!).
 
 ### Konfigurationsoptionen

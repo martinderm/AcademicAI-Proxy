@@ -408,11 +408,11 @@ Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigke
     {
       "currency": "USD",
       "models": {
-        "gpt-4o": { "input": 1.4, "output": 4.4 },
+        "gpt-4o": { "input": 2.75, "output": 11.0 },
         "gemini-2.5-pro": {
-          "input": 1.4,
-          "output": 4.4,
-          "context_over_200k": { "input": 2.8, "output": 8.8 }
+          "input": 1.25,
+          "output": 5.0,
+          "context_over_200k": { "input": 2.5, "output": 10.0 }
         }
       }
     }

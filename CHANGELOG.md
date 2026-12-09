@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Kostenwährung: USD deklariert, Zahl unverändert (T3b)
+- **`currency` ist jetzt `USD`.** Die Zahlen sind die Listenpreise der Quelle
+  `AcademicAI /api/v1/llm/models`; `gpt-4o` liegt rund 10 % über dem öffentlichen
+  OpenAI-Listenpreis. Keine Umrechnung, kein Kurs, keine neue Abhängigkeit — die
+  Beträge sind byte-identisch zu vorher.
+- **Sichtbar:** `X-AcademicAI-Cost-Currency` liefert `USD` statt `EUR`.
+- **Neu im Katalog:** `cost_unit: "per_token"` (die Quelle quotiert pro 1k, der
+  Katalog teilt genau einmal durch 1000). `/internal/cost-status` zeigt
+  `cost_unit` und `cost_unit_source`.
+- **Altlast behoben:** Eine im Katalog gespeicherte Währung überdauerte bisher jede
+  Konfiguration. Sie ist jetzt Cache-Metadatum; die effektive Währung gewinnt und
+  wird beim nächsten Speichern nachgezogen.
+- **Docs:** Die Formulierung „1:1 ohne Umrechnung" ist ersetzt; ADR 0001/0002 sind
+  als überholt markiert, ihr Inhalt bleibt erhalten.
+
 ## 0.9.0 - 2026-10-04
 
 ### opencode v2 Cost Integration: Config-Sync statt Plugin

@@ -237,6 +237,55 @@ def test_a_stale_catalog_label_is_rewritten_on_save(tmp_path):
     assert payload["currency"] == "USD", payload
 
 
+def test_a_stale_catalog_cannot_override_a_configured_currency(tmp_path, monkeypatch):
+    """The exact round-1 failure: stale EUR file must not beat a configured CHF."""
+    import academicai.cost_calculation as cc
+    import academicai.config as config
+
+    path = tmp_path / "catalog.json"
+    path.write_text(
+        json.dumps(
+            {
+                "updated_at": "2026-01-01T00:00:00+00:00",
+                "ttl_seconds": 86400,
+                "currency": "EUR",
+                "models": {
+                    "gpt-4o": {
+                        "model_id": "gpt-4o",
+                        "input_cost_per_token": "0.00000275",
+                        "output_cost_per_token": "0.000011",
+                        "currency": "EUR",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delitem(sys.modules, "server", raising=False)
+    monkeypatch.setattr(config, "COST_CURRENCY", "CHF", raising=False)
+
+    catalog = cc.ModelCatalog(cache_file=path)
+    assert catalog.currency == "CHF"
+    assert catalog.persisted_currency == "EUR"
+    pricing = catalog.get_pricing("gpt-4o")
+    assert pricing.currency == "CHF"
+
+    catalog._save_to_disk()
+    assert json.loads(path.read_text(encoding="utf-8"))["currency"] == "CHF"
+
+
+def test_an_explicit_constructor_currency_still_wins(tmp_path):
+    """A caller that names a currency explicitly is not overridden by the default."""
+    path = tmp_path / "catalog.json"
+    path.write_text(
+        json.dumps({"updated_at": "2026-01-01T00:00:00+00:00", "currency": "USD", "models": {}}),
+        encoding="utf-8",
+    )
+    catalog = ModelCatalog(cache_file=path, currency="EUR")
+    assert catalog.currency == "EUR"
+
+
 def test_a_catalog_with_an_unknown_unit_is_marked_as_an_assumption(tmp_path):
     path = tmp_path / "catalog.json"
     path.write_text(
@@ -276,7 +325,9 @@ def test_the_docs_name_the_source_and_the_gpt4o_discrepancy():
     root = Path(__file__).resolve().parent.parent
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "/api/v1/llm/models" in readme
-    assert "10" in readme  # the ~10 % gpt-4o discrepancy is stated
+    # The discrepancy is stated with its number, not just the word "10".
+    assert "10 %" in readme, "the ~10 % gpt-4o discrepancy is missing or vague"
+    assert "2,50 USD" in readme or "2.50" in readme
 
 
 def test_the_documented_example_number_is_arithmetically_true():
