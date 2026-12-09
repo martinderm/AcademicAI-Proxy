@@ -1,0 +1,39 @@
+# Exakte Auflösungen für den verifizierten, grünen Stand (T5).
+#
+# Bezug: requirements.txt bleibt die Absichtsdeklaration (Bereiche). Diese Datei
+# hält die exakte Auflösung fest, die die Suite grün sieht — kein Versionssprung,
+# keine neue Auflösung. Ein Neuaufbau daraus ergibt genau diese Versionen.
+#
+# Neuaufbau (siehe README):
+#   python -m venv .venv
+#   .venv/Scripts/python -m pip install -r requirements.lock
+#
+# Erzeugt aus `pip freeze` des verifizierten Standes am 2026-12-09,
+# primärer Checkout, Suite 3912 passed / 20 skipped.
+
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+click==8.5.1
+colorama==0.4.6
+fastapi==0.165.2
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+idna==3.21
+iniconfig==2.3.1
+opentelemetry-api==1.46.1
+packaging==26.4
+pip==25.3
+pluggy==1.7.0
+py==1.11.0
+pydantic==2.14.4
+pydantic_core==2.50.5
+Pygments==2.20.0
+pytest==9.1.1
+python-dotenv==1.2.2
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+uvicorn==0.49.0

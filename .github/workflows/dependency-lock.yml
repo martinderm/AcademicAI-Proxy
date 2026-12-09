@@ -1,0 +1,146 @@
+name: Dependency lock
+
+# T5: a fresh build must be deterministic, and the declared intent must not drift
+# from the resolution.
+#
+# Two distinct checks, deliberately separated because they can fail independently:
+#   1. Intent vs lock: every dependency declared in requirements.txt is pinned.
+#      This runs on the HOST environment, because a lock-built venv cannot see the
+#      intent file at all -- it only ever installs from the lock.
+#   2. Lock vs verified state: the lock matches the versions the suite runs against.
+#   3. Rebuild: a clean venv built from the lock reports exactly the locked set.
+
+on:
+  push:
+    paths:
+      - "requirements.txt"
+      - "requirements.lock"
+      - "tests/test_requirements_lock.py"
+      - ".github/workflows/dependency-lock.yml"
+  pull_request:
+    paths:
+      - "requirements.txt"
+      - "requirements.lock"
+      - "tests/test_requirements_lock.py"
+      - ".github/workflows/dependency-lock.yml"
+  workflow_dispatch:
+
+jobs:
+  lock:
+    name: Lock is exact, complete and reproducible
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      # Intent vs lock runs first and needs only the two files. It is deliberately
+      # stdlib-only: a fresh runner interpreter carries pip and nothing else, so an
+      # import of `packaging` here would fail on correct files. The equivalent,
+      # richer check runs later in the contract-test step where the dependency
+      # exists; this step catches the gross drift before anything is installed.
+      - name: Intent must be fully pinned
+        run: |
+          python - <<'PY'
+          import re
+          import sys
+
+          def canonical(name):
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          lock = {}
+          for line in open("requirements.lock", encoding="utf-8"):
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              if "==" not in line:
+                  print("not an exact pin in the lock:", line)
+                  sys.exit(1)
+              name, version = line.split("==", 1)
+              key = canonical(name.strip())
+              if key in lock:
+                  print("pinned twice in the lock:", key)
+                  sys.exit(1)
+              lock[key] = version.strip()
+
+          if not lock:
+              print("the lock is empty")
+              sys.exit(1)
+
+          declared = []
+          for line in open("requirements.txt", encoding="utf-8"):
+              line = line.split("#", 1)[0].strip()
+              if not line or line.startswith("-"):
+                  continue
+              name = re.split(r"[<>=!~;\[ ]", line, maxsplit=1)[0].strip()
+              if name:
+                  declared.append(canonical(name))
+
+          if not declared:
+              print("requirements.txt declares nothing")
+              sys.exit(1)
+
+          missing = sorted(n for n in declared if n not in lock)
+          if missing:
+              print("declared but not pinned:", missing)
+              sys.exit(1)
+          print("intent fully pinned:", len(declared), "declarations")
+          PY
+
+      # Install from the lock alone: no ranges, no fresh resolution.
+      - name: Install from the lock
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade -r requirements.lock
+          python -m pip install pytest packaging
+
+      - name: Lock contract tests
+        run: python -m pytest -q -rs tests/test_requirements_lock.py
+
+      # The rebuild check in its own venv, with set equality in both directions.
+      - name: Rebuild from the lock in a clean venv
+        run: |
+          python -m venv .rebuild
+          . .rebuild/bin/activate
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet -r requirements.lock
+          python - <<'PY'
+          import subprocess
+          import sys
+
+          def norm(name):
+              return name.lower().replace("_", "-")
+
+          lock = {}
+          for line in open("requirements.lock", encoding="utf-8"):
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              name, version = line.split("==", 1)
+              lock[norm(name)] = version
+
+          out = subprocess.run([sys.executable, "-m", "pip", "freeze"],
+                               capture_output=True, text=True, check=True).stdout
+          got = {}
+          for line in out.splitlines():
+              if "==" in line:
+                  name, version = line.split("==", 1)
+                  got[norm(name)] = version.strip()
+
+          expected = {n for n in lock if n != "pip"}
+          actual = set(got) - {"pip"}
+          problems = {}
+          if sorted(expected - actual):
+              problems["missing"] = sorted(expected - actual)
+          if sorted(actual - expected):
+              problems["unexpected"] = sorted(actual - expected)
+          for name in expected & actual:
+              if got[name] != lock[name]:
+                  problems.setdefault("drift", {})[name] = (lock[name], got[name])
+          if problems:
+              print(problems)
+              sys.exit(1)
+          print("rebuild matches the lock exactly:", len(expected), "distributions")
+          PY

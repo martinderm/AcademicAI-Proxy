@@ -1,3 +1,14 @@
+# Absichtsdeklaration: Bereiche, keine exakten Versionen.
+#
+# Die exakten, verifizierten Auflösungen stehen in `requirements.lock`. Für einen
+# reproduzierbaren Neuaufbau diese Lock-Datei verwenden, nicht dieses File:
+#
+#   python -m venv .venv
+#   .venv/Scripts/python -m pip install -r requirements.lock
+#
+# Dieses File bleibt die Absicht („welche Bibliothek, in welchem Mindestbereich"),
+# die Lock-Datei liefert die Auflösung.
+
 python-dotenv>=1.0.0
 httpx>=0.27.0
 fastapi>=0.111.0

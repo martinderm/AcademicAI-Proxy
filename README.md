@@ -235,10 +235,15 @@ Templates are provided under `docs/tenant-template/`.
 ## Quick start
 
 ```bash
-pip install -r requirements.txt
+# Reproduzierbar: die exakten, verifizierten Versionen aus der Lock-Datei
+pip install -r requirements.lock
 cp .env.example .env
 # edit .env
 ```
+
+`requirements.txt` bleibt die Absichtsdeklaration (Bereiche); `requirements.lock`
+liefert die exakten Auflösungen des verifizierten, grünen Standes. Ein Neuaufbau
+daraus ergibt genau diese Versionen — ein Test prüft das gegen den Ist-Stand.
 
 Run:
 
@@ -615,6 +620,7 @@ academicai-proxy/
   run_local_tests.ps1    # Offline and E2E test runner
   tests/                 # Comprehensive offline test suite (270+ tests)
   requirements.txt
+  requirements.lock      # Exakte, verifizierte Auflösungen (Neuaufbau)
   README.md
 ```
 
