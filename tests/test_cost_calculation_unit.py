@@ -31,7 +31,7 @@ def test_parse_model_costs_standard():
     assert pricing.output_cost_per_token == Decimal("0.000011")
     assert pricing.per_request_cost == Decimal("0")
     assert pricing.is_tiered is False
-    assert pricing.currency == "EUR"
+    assert pricing.currency == "USD"
     assert len(pricing.raw_costs) == 2
 
 
@@ -365,7 +365,7 @@ def test_model_catalog_get_status(tmp_path):
     assert status["last_refreshed_at"] is None
     assert status["is_stale"] is True
     assert status["ttl_seconds"] == 86400
-    assert status["currency"] == "EUR"
+    assert status["currency"] == "USD"
     assert status["catalog_file"] == str(catalog_file)
 
 

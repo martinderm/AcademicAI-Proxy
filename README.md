@@ -100,7 +100,7 @@ Da der AcademicAI-Endpunkt `/api/v1/cost/` für Standard-API-Clients `403 Forbid
 ### Preismechanik & Einheiten
 
 AcademicAI liefert über den Endpunkt `/api/v1/llm/models` die Kosteninformationen pro Modell in der Datenstruktur `costs`.
-- **Maßeinheit & Währung:** Preise in `costs` (für `input_tokens` und `output_tokens`) sind in **EUR pro 1.000 Tokens (1k Tokens)** angegeben (z. B. `0.00275` für `gpt-4o` Input = 0,00275 € / 1k Tokens).
+- **Maßeinheit & Währung:** Preise in `costs` (für `input_tokens` und `output_tokens`) sind **USD-Listenpreise der Quelle, pro 1.000 Tokens (1k Tokens)** angegeben (z. B. `0.275` für `gpt-4o` Input = 0,275 USD / 1k Tokens). Das sind die Zahlen, die AcademicAI liefert; sie werden nicht umgerechnet. `gpt-4o` liegt rund 10 % über dem öffentlichen OpenAI-Listenpreis. Der gespeicherte Wert pro Token trägt im Katalog `cost_unit: "per_token"`.
 - **Berechnungsformel:**
   $$\text{input\_rate} = \frac{\text{cost}}{1000}, \quad \text{output\_rate} = \frac{\text{cost}}{1000}$$
   $$\text{request\_cost} = (\text{prompt\_tokens} \times \text{input\_rate}) + (\text{completion\_tokens} \times \text{output\_rate}) + \text{per\_request\_cost}$$
@@ -144,7 +144,7 @@ Jede erfolgreiche Anfrage über `/v1/chat/completions` (sowohl non-streaming als
 | `X-AcademicAI-Output-Cost` | Berechnete Output-Token-Kosten | `0.000495` |
 | `X-AcademicAI-Prompt-Tokens` | Tatsächliche Prompt-Tokens | `120` |
 | `X-AcademicAI-Completion-Tokens` | Tatsächliche Completion-Tokens | `45` |
-| `X-AcademicAI-Cost-Currency` | Währung (Standard: EUR) | `EUR` |
+| `X-AcademicAI-Cost-Currency` | Währung (Standard: USD) | `USD` |
 | `X-AcademicAI-Cost-Estimated` | `true`, falls Modellpreise geschätzt/gestaffelt | `false` |
 
 *Hinweis:* Standard-OpenAI-Response-Payloads bleiben 100 % unverändert und frei von proprietären Feldern, um die Kompatibilität mit Clients wie Cursor, Codex oder OpenClaw zu garantieren.
@@ -164,7 +164,7 @@ opencode berechnet Session-Kosten aus `model.cost × tokens`. Für den Custom-Pr
 
 - **`GET /internal/opencode-models`** (authentifiziert via `verify_key`) liefert den lokalen `ModelCatalog` in opencodes Konvention (**Preis pro 1.000.000 Token**):
   ```json
-  {"currency": "EUR", "models": {"gpt-5-mini": {"input": 0.28, "output": 2.2}}}
+  {"currency": "USD", "cost_unit": "per_token", "models": {"gpt-5-mini": {"input": 0.28, "output": 2.2}}}
   ```
   Für gestaffelte Modelle kommt zusätzlich `context_over_200k` hinzu.
 - **opencode-Plugin** [`integrations/opencode/academicai-cost-plugin.js`](../integrations/opencode/academicai-cost-plugin.js) ruft diesen Endpoint beim Start auf und injiziert `cost` in die konfigurierten `academicai`-Modelle. Installation und Optionen: [`integrations/opencode/README.md`](../integrations/opencode/README.md).
@@ -172,7 +172,8 @@ opencode berechnet Session-Kosten aus `model.cost × tokens`. Für den Custom-Pr
 
 Grenzen (bewusst, siehe ADR [`docs/decisions/0001-opencode-cost-integration.md`](docs/decisions/0001-opencode-cost-integration.md) und [ADR 0002](docs/decisions/0002-opencode-v2-cost-sync.md)):
 
-- Werte sind **EUR**, opencode rendert `$` - bewusst 1:1 ohne Umrechnung.
+- Werte sind **USD**, die Listenpreise der Quelle [`AcademicAI /api/v1/llm/models`](https://github.com/martinderm/AcademicAI-Proxy) — keine Umrechnung, kein Kurs. Die Zahlen stammen unverändert von dort; `gpt-4o` liegt rund 10 % über dem öffentlichen OpenAI-Listenpreis.
+- `cost_unit` im Katalog sagt die Einheit des gespeicherten Werts: `per_token` (die Quelle quotiert pro 1 000 Tokens, der Katalog teilt genau einmal durch 1000).
 - `per_request_cost` und Cache-Preise (`cache_read`/`cache_write`) sind im opencode-Schema nicht abbildbar; `$ Spent` kann dadurch geringfügig unterschätzen.
 - **Long-Context-Tarif:** opencode **2.0.22** wendet `context_over_200k` korrekt als Tier ab 200k Input-Tokens an (Kostenformel v2: `(nicht-gecachter Input × input + Cache-Read × cache_read + (Output + Reasoning) × output) / 1e6`); der Proxy meldet die Stufe ab 128k, die Client-Standard-`limit.context`-Konvention von 128k hält die Rechnung bei Baseline-Raten. opencode **1.18.31** ignoriert das Feld (historisch, hermetisch verifiziert).
 - **Monats-/Tagesaggregation** (`/internal/cost-status`): `today`/`this_month` laufen auf **Wien-Lokalzeit** (Reset implizit am 1. um 00:00 Ortszeit, DST-korrekt); Zeitstempel bleiben UTC.
@@ -199,7 +200,7 @@ In der `.env` konfigurierbar:
 | Variable | Typ | Default | Beschreibung |
 | :--- | :--- | :--- | :--- |
 | `ACADEMICAI_ENABLE_LOCAL_COST_TRACKING` | bool | `true` | Aktiviert die lokale Kostenberechnung & Header |
-| `ACADEMICAI_COST_CURRENCY` | str | `EUR` | Währung für Abrechnung & Response-Header (Standard: EUR) |
+| `ACADEMICAI_COST_CURRENCY` | str | `USD` | Währung für Abrechnung & Response-Header (Standard: USD) |
 | `ACADEMICAI_MODEL_CATALOG_FILE` | str | `data/model_catalog.json` | Pfad zum persistenten Modellkatalog |
 | `ACADEMICAI_MODEL_CATALOG_TTL_SECONDS` | int | `86400` | Gültigkeitsdauer des Modellkatalogs in Sekunden (24 Stunden) |
 | `ACADEMICAI_LOCAL_COST_CACHE_FILE` | str | `data/local_cost_cache.json` | Pfad zur lokalen Aggregationsdatei |

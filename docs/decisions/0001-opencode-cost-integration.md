@@ -5,6 +5,11 @@
 > nicht mehr aufgerufen; ab opencode 2.0 übernimmt der Proxy-Config-Sync die
 > Kostenpflege. Die hier dokumentierte Plugin-Mechanik gilt nur noch für
 > **opencode 1.18.x**.
+>
+> **Nachtrag 2026-12-09 (Währung):** Die hier beschriebene 1:1-Übernahme ist
+> inhaltlich überholt. Die Zahlen sind **USD-Listenpreise der Quelle
+> `AcademicAI /api/v1/llm/models`**; der Proxy rechnet nicht um und führt keinen
+> Kurs. Der Cost-Header meldet `USD`. Siehe T3b und `README.md` §Preismechanik.
 
 - **Status:** Accepted (für opencode 1.18.x; für opencode ≥ 2.0 ersetzt durch [ADR 0002](0002-opencode-v2-cost-sync.md))
 - **Datum:** 2026-09-20

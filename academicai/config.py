@@ -123,7 +123,7 @@ class Settings:
     MODEL_CATALOG_FILE: str = "data/model_catalog.json"
     LOCAL_COST_CACHE_FILE: str = "data/local_cost_cache.json"
     LOCAL_COST_HISTORY_LIMIT: int = 500
-    COST_CURRENCY: str = "EUR"
+    COST_CURRENCY: str = "USD"
 
     # Payload & Request Limits
     MAX_MESSAGES: int = 200
@@ -199,7 +199,10 @@ class Settings:
             MODEL_CATALOG_FILE=catalog_file,
             LOCAL_COST_CACHE_FILE=str(e.get("ACADEMICAI_LOCAL_COST_CACHE_FILE", local_cost_cache_default)),
             LOCAL_COST_HISTORY_LIMIT=_parse_int(e.get("ACADEMICAI_LOCAL_COST_HISTORY_LIMIT"), 500, min_val=10),
-            COST_CURRENCY=str(e.get("ACADEMICAI_COST_CURRENCY", "EUR")).strip() or "EUR",
+            COST_CURRENCY=str(
+                e.get("ACADEMICAI_COST_CURRENCY", Settings.COST_CURRENCY)
+            ).strip()
+            or Settings.COST_CURRENCY,
 
             MAX_MESSAGES=_parse_int(e.get("ACADEMICAI_MAX_MESSAGES"), 200, min_val=1),
             MAX_TOOLS=_parse_int(e.get("ACADEMICAI_MAX_TOOLS"), 64, min_val=0),

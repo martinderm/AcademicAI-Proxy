@@ -237,7 +237,7 @@ bliebe daher bei `0`. Preishoheit und -berechnung liegen beim Proxy:
   `(nonCacheInput·input + cacheRead·cache_read + (output+reasoning)·output) / 1e6`.
 - `context_over_200k` wird als `tier {type: "context", size: 200000}` angewandt
   (hermetisch: `300000/500` auf `gpt-5.5` → `3.32475` = `11.0/49.5`).
-- Die Werte sind EUR, opencode rendert `$` (bewusst 1:1 ohne Umrechnung).
+- Die Werte sind USD, die Listenpreise der Quelle `AcademicAI /api/v1/llm/models`; keine Umrechnung, kein Kurs. `gpt-4o` liegt rund 10 % über dem öffentlichen OpenAI-Listenpreis.
 - Cache-Preise bleiben `0` → `$ Spent` unterschätzt bei Cache-Hits.
 - `per_request_cost` ist im opencode-Schema nicht abbildbar; die Anzeige gilt
   nur für neue Assistant-Messages (Alt-Sessions bleiben bei `0`).

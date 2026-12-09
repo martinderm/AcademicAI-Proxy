@@ -29,6 +29,15 @@ import academicai.config as config
 
 log = logging.getLogger("academicai-proxy")
 
+#: Die Zahlen im Katalog sind Listenpreise der Quelle in US-Dollar. Kein Kurs,
+#: keine Umrechnung — nur das Etikett, das die Zahl von Anfang an trug. Der Wert
+#: steht EINMAL, in ``academicai.config.Settings``; hier gibt es keinen zweiten.
+
+#: Die Einheit des gespeicherten Preises. Die Quelle quotiert pro 1 000 Tokens;
+#: ``parse_model_costs`` teilt genau einmal durch 1000, der Katalog hält pro Token.
+COST_UNIT_PER_TOKEN = "per_token"
+COST_UNITS = (COST_UNIT_PER_TOKEN, "per_1k_tokens", "per_1m_tokens")
+
 
 def _get_setting(name: str, explicit_value: Optional[Any] = None) -> Any:
     if explicit_value is not None:
@@ -335,6 +344,7 @@ class ModelCatalog:
         cache_file: Optional[Union[str, Path]] = None,
         ttl_seconds: Optional[int] = None,
         currency: Optional[str] = None,
+        cost_unit: Optional[str] = None,
     ):
         self._lock = threading.RLock()
         self._pricing_map: dict[str, ModelPricing] = {}
@@ -343,6 +353,8 @@ class ModelCatalog:
         self._explicit_file = cache_file
         self._explicit_ttl = ttl_seconds
         self._currency: Optional[str] = currency
+        self._cost_unit: Optional[str] = cost_unit
+        self._cost_unit_source: str = "declared" if cost_unit else "default"
 
         self._load_from_disk()
 
@@ -351,12 +363,44 @@ class ModelCatalog:
         with self._lock:
             if self._currency:
                 return self._currency
-            return str(_get_setting("COST_CURRENCY", "EUR"))
+            # Eine Quelle: der konfigurierte Wert (config / .env / server). Der
+            # Default steht in academicai.config.Settings, nicht hier.
+            configured = _get_setting("COST_CURRENCY")
+            if configured:
+                return str(configured)
+            return str(config.Settings.COST_CURRENCY)
 
     @currency.setter
     def currency(self, val: str) -> None:
         with self._lock:
             self._currency = val
+
+    @property
+    def cost_unit(self) -> str:
+        """Die Einheit des gespeicherten Preises (``input_cost_per_token``).
+
+        Die Quelle quotiert pro 1 000 Tokens; der Katalog hält den Wert pro **Token**
+        (``parse_model_costs`` teilt genau einmal durch 1000). ``cost_unit`` sagt
+        genau das, damit ein Leser nicht raten muss.
+        """
+        with self._lock:
+            return self._cost_unit or COST_UNIT_PER_TOKEN
+
+    @cost_unit.setter
+    def cost_unit(self, val: str) -> None:
+        with self._lock:
+            if val not in COST_UNITS:
+                self._cost_unit = COST_UNIT_PER_TOKEN
+                self._cost_unit_source = "assumed_per_token"
+                return
+            self._cost_unit = val
+            self._cost_unit_source = "declared"
+
+    @property
+    def cost_unit_source(self) -> str:
+        """``declared``, ``default`` oder ``assumed_per_token`` — nie still."""
+        with self._lock:
+            return self._cost_unit_source
 
     @property
     def cache_file_path(self) -> Path:
@@ -384,6 +428,14 @@ class ModelCatalog:
                     return
                 if "currency" in raw and raw["currency"]:
                     self._currency = str(raw["currency"])
+                # Ein alter Katalog ohne `cost_unit` ist nicht falsch, aber die
+                # Annahme wird benannt statt still gesetzt.
+                declared_unit = raw.get("cost_unit")
+                if declared_unit is None:
+                    self._cost_unit = COST_UNIT_PER_TOKEN
+                    self._cost_unit_source = "assumed_per_token"
+                else:
+                    self.cost_unit = str(declared_unit)
                 updated_str = raw.get("updated_at")
                 if updated_str:
                     try:
@@ -410,6 +462,7 @@ class ModelCatalog:
                 "updated_at": self._last_refreshed_at.isoformat() if self._last_refreshed_at else datetime.now(timezone.utc).isoformat(),
                 "ttl_seconds": self.ttl_seconds,
                 "currency": self.currency,
+                "cost_unit": self.cost_unit,
                 "models": {k: v.to_dict() for k, v in self._pricing_map.items()},
             }
 

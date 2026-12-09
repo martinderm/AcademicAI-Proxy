@@ -263,7 +263,7 @@ Das Modul [`academicai/config.py`](../../academicai/config.py) ist die zentrale 
 | `MODEL_CATALOG_TTL_SECONDS` | `ACADEMICAI_MODEL_CATALOG_TTL_SECONDS` | `int` | `86400` | Gültigkeitsdauer des Modellkatalogs in Sekunden (24h) |
 | `LOCAL_COST_CACHE_FILE` | `ACADEMICAI_LOCAL_COST_CACHE_FILE` | `str` | `"data/local_cost_cache.json"` | Pfad zur persistenten Aggregationsdatei |
 | `LOCAL_COST_HISTORY_LIMIT` | `ACADEMICAI_LOCAL_COST_HISTORY_LIMIT` | `int` | `500` | Maximale Einträge im Ringpuffer der Request-Historie |
-| `COST_CURRENCY` | `ACADEMICAI_COST_CURRENCY` | `str` | `"EUR"` | Währung für lokale Abrechnung & Response-Header |
+| `COST_CURRENCY` | `ACADEMICAI_COST_CURRENCY` | `str` | `"USD"` | Währung für lokale Abrechnung & Response-Header |
 | `MAX_MESSAGES` | `ACADEMICAI_MAX_MESSAGES` | `int` | `200` | Maximal zulässige Anzahl an Chat-Nachrichten pro Request (Schutzgrenze 413) |
 | `MAX_TOOLS` | `ACADEMICAI_MAX_TOOLS` | `int` | `64` | Maximal übermittelte Tool-Definitionen (Schutzgrenze 413) |
 | `MAX_MESSAGE_TEXT_CHARS` | `ACADEMICAI_MAX_MESSAGE_TEXT_CHARS` | `int` | `500000` | Max. Zeichenlänge pro Einzelnachricht (Text/Prompt-Payload; Schutzgrenze 413) |
@@ -389,7 +389,7 @@ Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigke
   - `X-AcademicAI-Output-Cost`: Berechnete Completion-Token-Kosten.
   - `X-AcademicAI-Prompt-Tokens`: Tatsächliche Prompt-Tokens.
   - `X-AcademicAI-Completion-Tokens`: Tatsächliche Completion-Tokens.
-  - `X-AcademicAI-Cost-Currency`: Währung (`"EUR"`).
+  - `X-AcademicAI-Cost-Currency`: Währung (`"USD"`).
   - `X-AcademicAI-Cost-Estimated`: `"true"` bei gestaffelten oder fehlenden Modellpreisen, sonst `"false"`.
 
 ### opencode-kompatible Kostenzuordnung (`build_opencode_cost_map`)
@@ -406,7 +406,8 @@ Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigke
   - Löst den Katalog dynamisch auf (`_get_model_catalog` / `get_model_catalog`), damit Tests den Katalog monkeypatchen können, und liefert:
     ```json
     {
-      "currency": "EUR",
+      "currency": "USD",
+      "cost_unit": "per_token",
       "models": {
         "gpt-4o": { "input": 1.4, "output": 4.4 },
         "gemini-2.5-pro": {
