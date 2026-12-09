@@ -117,6 +117,26 @@ def test_the_plan_without_a_client_limit_says_nothing():
     assert plan.rejection is None
 
 
+def test_build_request_body_also_refuses_below_the_minimum():
+    """The direct path (no route) must not silently drop a too-small limit."""
+    import pytest as _pytest
+
+    from academicai.errors import BadRequestError
+
+    minimum = MINIMUM_MAX_TOKENS["claude-opus-4-6"]
+    with _pytest.raises(BadRequestError) as info:
+        _body("claude-opus-4-6", max_tokens=minimum - 1)
+    assert info.value.error_code == "max_tokens_below_minimum"
+    assert info.value.param == "max_tokens"
+
+
+def test_the_larger_of_two_divergent_limit_fields_is_not_used_by_accident():
+    """Both fields present with different values: max_tokens wins, deliberately."""
+    body = _body("gpt-4o", max_tokens=100, max_completion_tokens=200)
+    assert body["maxTokens"] == 100
+    assert "maxCompletionTokens" not in body
+
+
 # ---------------------------------------------------------------------------
 # 3. Route: 400 vor jedem Upstream-Aufruf
 # ---------------------------------------------------------------------------
@@ -175,6 +195,21 @@ def test_route_rejects_claude_below_the_minimum_without_calling_upstream(route_c
     mock.completion.assert_not_called()
 
 
+def test_responses_route_also_rejects_below_the_minimum(route_client):
+    """The 400 lives in the shared pipeline; the Responses route must get it too."""
+    client, headers, mock = route_client
+    minimum = MINIMUM_MAX_TOKENS["claude-opus-4-6"]
+
+    r = client.post(
+        "/v1/responses",
+        headers=headers,
+        json={"model": "claude-opus-4-6", "input": "hi", "max_output_tokens": minimum - 1},
+    )
+    assert r.status_code == 400, r.text[:300]
+    assert r.json()["error"]["param"] == "max_tokens", r.json()
+    mock.completion.assert_not_called()
+
+
 def test_route_accepts_claude_at_the_minimum(route_client):
     client, headers, mock = route_client
     minimum = MINIMUM_MAX_TOKENS["claude-opus-4-6"]
@@ -226,6 +261,30 @@ def test_route_reports_the_responses_parameter_name_when_ignored(route_client):
     )
     assert r.status_code == 200, r.text[:300]
     assert r.headers.get(LIMIT_IGNORED_HEADER) == "max_output_tokens", dict(r.headers)
+
+
+def test_route_logs_the_ignored_limit_structurally(route_client, caplog):
+    """Rule 1 names a structured log line; without it the ignore case is half-silent."""
+    import logging
+
+    client, headers, mock = route_client
+    mock.completion.return_value = _completion()
+
+    with caplog.at_level(logging.WARNING, logger="academicai-proxy"):
+        r = client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                "model": "gpt-5-mini",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 128,
+            },
+        )
+    assert r.status_code == 200, r.text[:300]
+    joined = " ".join(record.getMessage() for record in caplog.records)
+    assert "token_limit_ignored" in joined, joined
+    assert "gpt-5-mini" in joined, joined
+    assert "max_tokens" in joined, joined
 
 
 def test_route_sets_no_header_when_the_limit_was_forwarded(route_client):

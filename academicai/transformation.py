@@ -149,7 +149,8 @@ def build_request_body(model: str, messages: list, optional_params: dict) -> dic
     messages                  → messages  (system-messages werden gemergt)
     temperature               → temperature
     max_tokens                → maxTokens
-    max_completion_tokens     → maxCompletionTokens
+    max_completion_tokens     → maxTokens  (übersetzt; der Upstream akzeptiert
+                                maxCompletionTokens bei keiner Familie)
     frequency_penalty         → frequencyPenalty
     presence_penalty          → presencePenalty
     stop                      → stop  (Mistral only, wird trotzdem durchgereicht)
@@ -163,11 +164,10 @@ def build_request_body(model: str, messages: list, optional_params: dict) -> dic
         "messages": _normalize_messages(messages),
     }
 
-    # Einfache 1:1 Felder
+    # Einfache 1:1 Felder. Die beiden Limit-Schluessel stehen bewusst NICHT hier:
+    # sie werden unten ueber academicai/token_limits.py entschieden.
     scalar_mapping = {
         "temperature": "temperature",
-        "max_tokens": "maxTokens",
-        "max_completion_tokens": "maxCompletionTokens",
         "frequency_penalty": "frequencyPenalty",
         "presence_penalty": "presencePenalty",
         "stop": "stop",
@@ -190,10 +190,18 @@ def build_request_body(model: str, messages: list, optional_params: dict) -> dic
     # `max_completion_tokens` wird dorthin uebersetzt, und Familien ohne
     # funktionierendes Feld bekommen gar keines.
     limit_plan = resolve_limit(model, optional_params)
+    if limit_plan.rejection is not None:
+        # Auch der direkte Pfad (academicai.completion ohne Route) darf ein Limit
+        # nicht still verwerfen: dieselbe Ablehnung wie in der Pipeline.
+        from .errors import BadRequestError
+
+        raise BadRequestError(
+            limit_plan.rejection["message"],
+            error_code=limit_plan.rejection["code"],
+            param=limit_plan.rejection["param"],
+        )
 
     for openai_key, academicai_key in scalar_mapping.items():
-        if openai_key in ("max_tokens", "max_completion_tokens"):
-            continue
         if openai_key in optional_params and optional_params[openai_key] is not None:
             # Strip parameters not supported by non-OpenAI models
             if not is_openai_model and openai_key in ("frequency_penalty", "presence_penalty"):
