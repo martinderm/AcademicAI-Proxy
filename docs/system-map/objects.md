@@ -407,7 +407,6 @@ Kapselt die vollkommen autonome, anfragegenaue Kostenermittlung ohne Abhängigke
     ```json
     {
       "currency": "USD",
-      "cost_unit": "per_token",
       "models": {
         "gpt-4o": { "input": 1.4, "output": 4.4 },
         "gemini-2.5-pro": {
@@ -655,7 +654,7 @@ Das Root-Skript [`test_models_connectivity.py`](../../test_models_connectivity.p
   - Erkennt sowohl OpenAI-kompatible Fehler (`{"error": {"message": ...}}`) als auch tief geschachtelte AcademicAI-Fehler (`{"meta": {"error": {"message": ...}}}`).
   - Verhindert das irreführende Maskieren von Kontingentfehlern als `"Backend 500"`; zeigt stattdessen z.B. `[FAIL] HTTP 429: AcademicAI Cost Limit Reached: API Client Error: Cost limit reached`.
 - **Modell-Listing (`--list` / `-l`):**
-  - Zeigt alle verfügbaren Modelle tabellarisch mit Kontextgröße, maximalem Token-Limit und normalisierten Preisen in `€/1M` an, ohne Test-Prompts abzufeuern.
+  - Zeigt alle verfügbaren Modelle tabellarisch mit Kontextgröße, maximalem Token-Limit und normalisierten Preisen in `USD/1M` an, ohne Test-Prompts abzufeuern.
 - **Selektives Filtern (`--model <name>` / `-m <name>`):**
   - Ermöglicht gezieltes Testen einzelner Modelle oder Modell-Familien (z.B. `-m gpt-5-mini` oder `-m claude`).
 

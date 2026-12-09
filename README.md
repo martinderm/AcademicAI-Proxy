@@ -100,7 +100,7 @@ Da der AcademicAI-Endpunkt `/api/v1/cost/` für Standard-API-Clients `403 Forbid
 ### Preismechanik & Einheiten
 
 AcademicAI liefert über den Endpunkt `/api/v1/llm/models` die Kosteninformationen pro Modell in der Datenstruktur `costs`.
-- **Maßeinheit & Währung:** Preise in `costs` (für `input_tokens` und `output_tokens`) sind **USD-Listenpreise der Quelle, pro 1.000 Tokens (1k Tokens)** angegeben (z. B. `0.275` für `gpt-4o` Input = 0,275 USD / 1k Tokens). Das sind die Zahlen, die AcademicAI liefert; sie werden nicht umgerechnet. `gpt-4o` liegt rund 10 % über dem öffentlichen OpenAI-Listenpreis. Der gespeicherte Wert pro Token trägt im Katalog `cost_unit: "per_token"`.
+- **Maßeinheit & Währung:** Preise in `costs` (für `input_tokens` und `output_tokens`) sind **USD-Listenpreise der Quelle, pro 1.000 Tokens (1k Tokens)** angegeben (z. B. `0.00275` für `gpt-4o` Input = 0,00275 USD / 1k Tokens = 2,75 USD / 1 Mio. Tokens). Das sind die Zahlen, die AcademicAI liefert; sie werden nicht umgerechnet. `gpt-4o` liegt damit rund 10 % über dem öffentlichen OpenAI-Listenpreis (2,50 USD / 1 Mio.). Der gespeicherte Wert pro Token trägt im Katalog `cost_unit: "per_token"`.
 - **Berechnungsformel:**
   $$\text{input\_rate} = \frac{\text{cost}}{1000}, \quad \text{output\_rate} = \frac{\text{cost}}{1000}$$
   $$\text{request\_cost} = (\text{prompt\_tokens} \times \text{input\_rate}) + (\text{completion\_tokens} \times \text{output\_rate}) + \text{per\_request\_cost}$$
@@ -113,8 +113,8 @@ AcademicAI aggregiert Modelle über Google Cloud (Vertex AI) und Microsoft Azure
 
 1. **Google Gemini Pro (`gemini-2.5-pro`):**
    - **Tarifschwelle:** Getrennt bei exakt **128k Tokens Prompt-Länge** (`128.000 Tokens`).
-   - **Basis-Stufe ($\le 128\text{k}$ Tokens):** Input € 1,25 / 1M Tokens (`0.00125` € / 1k), Output € 10,00 / 1M Tokens (`0.01` € / 1k).
-   - **Long-Context-Stufe ($> 128\text{k}$ Tokens):** Input € 2,50 / 1M Tokens (`0.0025` € / 1k, verdoppelt), Output € 15,00 / 1M Tokens (`0.015` € / 1k, 1,5x).
+   - **Basis-Stufe ($\le 128\text{k}$ Tokens):** Input USD 1,25 / 1M Tokens (`0.00125` USD / 1k), Output USD 10,00 / 1M Tokens (`0.01` USD / 1k).
+   - **Long-Context-Stufe ($> 128\text{k}$ Tokens):** Input USD 2,50 / 1M Tokens (`0.0025` USD / 1k, verdoppelt), Output USD 15,00 / 1M Tokens (`0.015` USD / 1k, 1,5x).
    - **Quellen:**
      - [Google Cloud Vertex AI Pricing — Gemini Models](https://cloud.google.com/vertex-ai/generative-ai/pricing#gemini-models)
      - [Google AI Studio Developer API Pricing](https://ai.google.dev/pricing)
@@ -122,8 +122,8 @@ AcademicAI aggregiert Modelle über Google Cloud (Vertex AI) und Microsoft Azure
 2. **OpenAI via Microsoft Azure (`gpt-5.5`):**
    - **Tarifschwelle & Definition:** Azure unterscheidet zwischen *Short Context* (`ShortCo`) und *Long Context* (`LongCo`). Laut Microsoft bezieht sich *Context* hierbei strikt auf die Anzahl der Input-Tokens des einzelnen Requests (*"number of input tokens in an individual request"*), nicht auf das Modell-Kontextfenster oder Output-Tokens.
    - **Schwelle:** Anfragen bis **128k Input-Tokens** (`128.000 Tokens`) fallen unter *Short Context*; Anfragen mit **mehr als 128k Input-Tokens** unter *Long Context*.
-   - **Short-Context-Stufe ($\le 128\text{k}$ Tokens):** Input € 5,50 / 1M Tokens (`0.0055` € / 1k), Output € 33,00 / 1M Tokens (`0.033` € / 1k).
-   - **Long-Context-Stufe ($> 128\text{k}$ Tokens):** Input € 11,00 / 1M Tokens (`0.011` € / 1k, exakt 2x), Output € 49,50 / 1M Tokens (`0.0495` € / 1k, exakt 1,5x).
+   - **Short-Context-Stufe ($\le 128\text{k}$ Tokens):** Input USD 5,50 / 1M Tokens (`0.0055` USD / 1k), Output USD 33,00 / 1M Tokens (`0.033` USD / 1k).
+   - **Long-Context-Stufe ($> 128\text{k}$ Tokens):** Input USD 11,00 / 1M Tokens (`0.011` USD / 1k, exakt 2x), Output USD 49,50 / 1M Tokens (`0.0495` USD / 1k, exakt 1,5x).
    - **Quellen:**
      - [Microsoft Foundry / Azure OpenAI Model Concepts — Short context and long context](https://learn.microsoft.com/en-us/azure/ai-foundry/foundry-models/concepts/models-sold-directly-by-azure?pivots=azure-openai#short-context-and-long-context)
      - [Azure OpenAI Service Pricing](https://azure.microsoft.com/en-us/pricing/details/azure-openai/)
@@ -164,8 +164,9 @@ opencode berechnet Session-Kosten aus `model.cost × tokens`. Für den Custom-Pr
 
 - **`GET /internal/opencode-models`** (authentifiziert via `verify_key`) liefert den lokalen `ModelCatalog` in opencodes Konvention (**Preis pro 1.000.000 Token**):
   ```json
-  {"currency": "USD", "cost_unit": "per_token", "models": {"gpt-5-mini": {"input": 0.28, "output": 2.2}}}
+  {"currency": "USD", "models": {"gpt-5-mini": {"input": 0.28, "output": 2.2}}}
   ```
+  Die Zahlen in diesem Body sind **pro 1.000.000 Token** (opencode-Konvention), nicht `per_token`; die `cost_unit`-Angabe gilt nur für den Katalog auf der Platte.
   Für gestaffelte Modelle kommt zusätzlich `context_over_200k` hinzu.
 - **opencode-Plugin** [`integrations/opencode/academicai-cost-plugin.js`](../integrations/opencode/academicai-cost-plugin.js) ruft diesen Endpoint beim Start auf und injiziert `cost` in die konfigurierten `academicai`-Modelle. Installation und Optionen: [`integrations/opencode/README.md`](../integrations/opencode/README.md).
 - **opencode 2.x nutzt statt des Plugins den Proxy-Config-Sync:** der Proxy schreibt beim Start die `cost`-Felder direkt in die globale opencode-Config (Begründung und Mechanik: [ADR 0002](docs/decisions/0002-opencode-v2-cost-sync.md)); das Plugin bleibt nur für 1.18.x-Bestandsinstallationen relevant.
@@ -330,7 +331,7 @@ python test_models_connectivity.py -m claude
 Key features:
 - **Dual-Mode**: Test through local proxy or directly against upstream BOKU AcademicAI API (`--upstream` / `-u`).
 - **Precise Error Diagnostics**: Formats OpenAI-style `error.message`, BOKU `meta.error.message` (e.g. `Cost limit reached`), and FastAPI details without masking.
-- **Model Listing**: Formats context window, output token limit, and normalized input/output costs in €/1M tokens (`--list` / `-l`).
+- **Model Listing**: Formats context window, output token limit, and normalized input/output costs in USD/1M tokens (`--list` / `-l`).
 
 
 ## Runtime hardening defaults

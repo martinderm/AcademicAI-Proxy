@@ -93,9 +93,11 @@ jedem Fall.
 
 ## Semantik & Grenzen (Semantics & limits, opencode 1.18.x)
 
-- **EUR wird als USD dargestellt.** Der Proxy liefert `currency: "EUR"`; opencode
-  rendert seinerseits `$ Spent` und rechnet nicht um. Die Beträge erscheinen
-  daher 1:1 als Dollar — die Zahlen stimmen, nur das Währungssymbol nicht.
+- **USD, keine Umrechnung.** Der Proxy liefert `currency: "USD"` — die
+  Listenpreise der Quelle `AcademicAI /api/v1/llm/models`. opencode rendert
+  `$ Spent` und rechnet nicht um; die Zahlen stimmen und tragen jetzt auch das
+  richtige Währungssymbol. `gpt-4o` liegt rund 10 % über dem öffentlichen
+  OpenAI-Listenpreis.
 - **Raten pro 1.000.000 Token.** Die injizierten `input`/`output`-Raten sind
   Preise pro 1.000.000 Token (opencode-Konvention).
 - **Keine Cache-Preise.** `cache_read`/`cache_write` werden nicht injiziert, da
